@@ -67,4 +67,14 @@ struct OperationCopyTests {
         #expect(RussianCopy.operationError(e)
             == "iPhone отключён\nСпутники AAE/XMP не разложены рядом с копиями (журнал не прочитан) — они в /A/x")
     }
+
+    @Test func appUninstallSummary() {
+        let r = AppUninstallReport(deleted: ["a"], failed: [AppUninstallFailure(bundleID: "b", message: "x")])
+        #expect(RussianCopy.uninstallSummary(r) == "Удалено 1 приложение, не удалось 1")
+        let many = AppUninstallReport(deleted: ["a", "b", "c", "d", "e"], failed: [])
+        #expect(RussianCopy.uninstallSummary(many) == "Удалено 5 приложений, не удалось 0")
+        var cancelled = AppUninstallReport(deleted: ["a", "b"], failed: [])
+        cancelled.cancelled = true
+        #expect(RussianCopy.uninstallSummary(cancelled) == "Удалено 2 приложения, не удалось 0; операция отменена")
+    }
 }

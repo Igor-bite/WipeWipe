@@ -3,7 +3,7 @@ import Foundation
 import WipeCore
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>|photos|delete-test <имя файла>>\n".utf8))
+    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>|photos|apps|delete-test <имя файла>>\n".utf8))
     exit(64)
 }
 
@@ -119,7 +119,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first,
-      ["info", "pair", "disk-usage", "ls-dcim", "docs", "photos", "delete-test"].contains(command)
+      ["info", "pair", "disk-usage", "ls-dcim", "docs", "photos", "apps", "delete-test"].contains(command)
 else { usage() }
 if command == "docs" && args.count < 2 { usage() }
 if command == "delete-test" && (args.count != 2 || args[1].isEmpty) { usage() }
@@ -147,6 +147,13 @@ do {
         _ = try await walk(fs, "/Documents", depth: 0, limit: .max, printed: &printed)
     case "photos":
         try await probePhotos(udid: udid, media: try await bridge.mediaReadOnly(udid: udid))
+    case "apps":
+        // Только чтение: топ-20 пользовательских приложений по размеру.
+        let apps = try await bridge.listApps(udid: udid).sorted { $0.totalBytes > $1.totalBytes }
+        print("Приложений: \(apps.count), всего \(fmt(apps.reduce(0) { $0 + $1.totalBytes }))")
+        for app in apps.prefix(20) {
+            print("\(fmt(app.totalBytes))  (приложение \(fmt(app.staticBytes)), данные \(fmt(app.dynamicBytes)))  \(app.name)  \(app.bundleID)  v\(app.version)\(app.fileSharingEnabled ? "  [есть файлы]" : "")")
+        }
     case "delete-test":
         try await deleteTest(name: args[1], udid: udid, media: try await bridge.mediaReadOnly(udid: udid))
     default:

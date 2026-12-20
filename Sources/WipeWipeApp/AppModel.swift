@@ -65,6 +65,17 @@ final class AppModel {
     /// Сводка последней операции (показывается alert'ом).
     var photoOperationResult: PhotoOperationResult?
 
+    /// Приложения текущего iPhone (`appsUDID`); пусто, пока не загружены.
+    var apps: [AppInfo] = []
+    var appsUDID: String?
+    var appsLoading = false
+    var appsError: String?
+    /// Название идущей операции над приложениями; nil — свободно.
+    var appOperation: String?
+    var appOperationResult: AppOperationResult?
+    @ObservationIgnored var appTask: Task<Void, Never>?
+    @ObservationIgnored private(set) lazy var appIcons = AppIconLoader(bridge: bridge)
+
     /// Превью сетки: кэш в памяти + не больше 4 запросов к iPhone одновременно (общий лимит с анализом).
     @ObservationIgnored let thumbnails: ThumbnailLoader
     /// Анализ фото и находки; без индекса (`index.sqlite` не открылся) — недоступен, остальное работает.
@@ -166,6 +177,10 @@ final class AppModel {
         } else {
             lastReadyUDID = nil
             storage = nil; photoBytes = nil; appBytes = nil
+        }
+        if appsUDID != nil, appsUDID != deviceInfo?.udid {
+            apps = []; appsUDID = nil; appsError = nil; appBytes = nil
+            appIcons.reset()
         }
         if photosUDID != nil, photosUDID != deviceInfo?.udid {
             photos = []; photosUDID = nil; photosError = nil; photoBytes = nil

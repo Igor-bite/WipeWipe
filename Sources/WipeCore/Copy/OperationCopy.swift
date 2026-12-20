@@ -21,6 +21,14 @@ extension RussianCopy {
         return parts.joined(separator: "; ")
     }
 
+    /// «Удалено N приложений, не удалось M» (+ пометка об отмене).
+    public static func uninstallSummary(_ r: AppUninstallReport) -> String {
+        let n = r.deleted.count
+        var text = "Удалено \(n) \(plural(n, "приложение", "приложения", "приложений")), не удалось \(r.failed.count)"
+        if r.cancelled { text += "; операция отменена" }
+        return text
+    }
+
     public static func operationError(_ error: any Error) -> String {
         switch error {
         case PipelineError.insufficientSpace(let needed, let available):

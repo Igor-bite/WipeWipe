@@ -115,3 +115,15 @@ enum Scenario {
             ])
     }
 }
+
+extension AppInfo {
+    /// Единственный фикстурный конструктор `AppInfo` для тестов; все параметры со значениями по умолчанию.
+    static func fixture(
+        _ bundleID: String = "com.example.app", name: String? = nil, version: String = "1.0",
+        s: Int64 = 1_000, d: Int64 = 0, files: Bool = false
+    ) -> AppInfo {
+        AppInfo(
+            bundleID: bundleID, name: name ?? bundleID, version: version,
+            staticBytes: s, dynamicBytes: d, fileSharingEnabled: files)
+    }
+}

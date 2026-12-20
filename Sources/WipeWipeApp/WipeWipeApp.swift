@@ -82,7 +82,8 @@ struct RootView: View {
             case .photos(.all): PhotosView(model: model, filter: .all)
             case .photos(let filter):
                 if let kind = filter.findingKind { FindingsView(model: model, filter: filter, kind: kind).id(filter) }
-            case .apps, .journal:
+            case .apps: AppsView(model: model)
+            case .journal:
                 ContentUnavailableView("Скоро", systemImage: "hourglass",
                                        description: Text("Раздел появится в одной из следующих версий"))
             }

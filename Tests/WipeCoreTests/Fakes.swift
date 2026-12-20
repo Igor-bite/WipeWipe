@@ -49,6 +49,29 @@ final class FakeBridge: DeviceBridging, @unchecked Sendable {
         guard let fs = documents[bundleID] else { throw DeviceError.service("no such app") }
         return fs
     }
+
+    // MARK: Приложения
+    var apps: [AppInfo] = []
+    var listAppsError: DeviceError?
+    /// Ошибки uninstallApp по bundleID.
+    var uninstallErrors: [String: any Error] = [:]
+    /// Вызывается в начале каждого uninstallApp (до ошибки/успеха).
+    var onUninstall: (@Sendable (String) -> Void)?
+    var icons: [String: Data] = [:]
+    private var _uninstallCalls: [String] = []
+    var uninstallCalls: [String] { callLock.withLock { _uninstallCalls } }
+
+    func listApps(udid: String) async throws -> [AppInfo] {
+        if let listAppsError { throw listAppsError }
+        return apps
+    }
+    func uninstallApp(udid: String, bundleID: String) async throws {
+        callLock.withLock { _uninstallCalls.append(bundleID) }
+        onUninstall?(bundleID)
+        if let e = uninstallErrors[bundleID] { throw e }
+        callLock.withLock { apps.removeAll { $0.bundleID == bundleID } }
+    }
+    func appIcon(udid: String, bundleID: String) async throws -> Data? { icons[bundleID] }
 }
 
 /// In-memory путь→данные. Каталоги выводятся из префиксов путей. Task 6 переиспользует.

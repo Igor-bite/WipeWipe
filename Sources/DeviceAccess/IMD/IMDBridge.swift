@@ -64,6 +64,36 @@ public actor IMDBridge: DeviceBridging {
         try AFCReadWrite(udid: udid, bundleID: bundleID)
     }
 
+    public func listApps(udid: String) async throws -> [AppInfo] {
+        let device = try openDevice(udid: udid)
+        defer { idevice_free(device) }
+        return try InstProxyClient(device: device).browseUserApps()
+    }
+
+    public func uninstallApp(udid: String, bundleID: String) async throws {
+        guard isValidBundleID(bundleID) else { throw DeviceError.service("uninstall:invalid_bundle_id") }
+        let device = try openDevice(udid: udid)
+        defer { idevice_free(device) }
+        try InstProxyClient(device: device).uninstall(bundleID: bundleID)
+    }
+
+    public func appIcon(udid: String, bundleID: String) async throws -> Data? {
+        guard isValidBundleID(bundleID) else { return nil }
+        var device: idevice_t?
+        guard idevice_new_with_options(&device, udid, IDEVICE_LOOKUP_USBMUX) == IDEVICE_E_SUCCESS, let device else {
+            return nil
+        }
+        defer { idevice_free(device) }
+        return springboardIcon(device: device, bundleID: bundleID)
+    }
+
+    private func openDevice(udid: String) throws -> idevice_t {
+        var device: idevice_t?
+        let derr = idevice_new_with_options(&device, udid, IDEVICE_LOOKUP_USBMUX)
+        guard derr == IDEVICE_E_SUCCESS, let device else { throw mapIdevice(derr) }
+        return device
+    }
+
     /// Сырой словарь домена `com.apple.disk_usage`, строками `ключ = значение` (для wipe-probe disk-usage).
     public func rawDiskUsage(udid: String) async throws -> String {
         let dict = try lockdownDictionary(udid: udid, domain: "com.apple.disk_usage")
