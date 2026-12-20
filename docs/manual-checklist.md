@@ -16,4 +16,7 @@
 
 ## Файлы приложений
 
+- [ ] `wipe-probe ls-dcim` печатает первые 50 записей `/DCIM` с размерами (только чтение).
+- [ ] `wipe-probe docs <bundleID>` печатает дерево Documents приложения; результат `VendDocuments` записать в docs/device-findings.md.
+
 ## Обзор/Журнал

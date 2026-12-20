@@ -3,7 +3,7 @@ import Foundation
 import WipeCore
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage>\n".utf8))
+    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>>\n".utf8))
     exit(64)
 }
 
@@ -28,8 +28,22 @@ func fmt(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-let args = CommandLine.arguments.dropFirst()
-guard let command = args.first, ["info", "pair", "disk-usage"].contains(command) else { usage() }
+/// Рекурсивный обход; печатает не больше `limit` записей. Возвращает true, если лимит достигнут.
+func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit: Int, printed: inout Int) async throws -> Bool {
+    for entry in try await fs.list(path).sorted(by: { $0.path < $1.path }) {
+        if printed >= limit { return true }
+        let name = entry.path.split(separator: "/").last.map(String.init) ?? entry.path
+        let indent = String(repeating: "  ", count: depth)
+        print(entry.isDirectory ? "\(indent)\(name)/" : "\(indent)\(name)  \(fmt(entry.size))")
+        printed += 1
+        if entry.isDirectory, try await walk(fs, entry.path, depth: depth + 1, limit: limit, printed: &printed) { return true }
+    }
+    return false
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+guard let command = args.first, ["info", "pair", "disk-usage", "ls-dcim", "docs"].contains(command) else { usage() }
+if command == "docs" && args.count < 2 { usage() }
 
 let bridge = IMDBridge()
 do {
@@ -43,6 +57,15 @@ do {
     case "pair":
         try await bridge.requestPairing(udid: udid)
         print("paired: доверие установлено")
+    case "ls-dcim":
+        let fs = try await bridge.mediaReadOnly(udid: udid)
+        var printed = 0
+        let truncated = try await walk(fs, "/DCIM", depth: 0, limit: 50, printed: &printed)
+        if truncated { print("… показаны первые 50 записей") }
+    case "docs":
+        let fs = try await bridge.appDocuments(udid: udid, bundleID: args[1])
+        var printed = 0
+        _ = try await walk(fs, "/Documents", depth: 0, limit: .max, printed: &printed)
     default:
         print(try await bridge.rawDiskUsage(udid: udid))
     }

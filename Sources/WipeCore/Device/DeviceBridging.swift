@@ -4,4 +4,8 @@ public protocol DeviceBridging: Sendable {
     /// Показывает на телефоне запрос «Доверять этому компьютеру?».
     func requestPairing(udid: String) async throws
     func storage(udid: String) async throws -> StorageInfo
+    /// AFC /var/mobile/Media; доступны пути только под "/DCIM".
+    func mediaReadOnly(udid: String) async throws -> any ReadOnlyRemoteFileSystem
+    /// house_arrest VendDocuments; корень "/Documents".
+    func appDocuments(udid: String, bundleID: String) async throws -> any RemoteFileSystem
 }

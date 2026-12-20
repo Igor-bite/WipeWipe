@@ -56,6 +56,14 @@ public actor IMDBridge: DeviceBridging {
         try storageInfo(from: try lockdownDictionary(udid: udid, domain: "com.apple.disk_usage"))
     }
 
+    public func mediaReadOnly(udid: String) async throws -> any ReadOnlyRemoteFileSystem {
+        try AFCReadOnly(udid: udid)
+    }
+
+    public func appDocuments(udid: String, bundleID: String) async throws -> any RemoteFileSystem {
+        try AFCReadWrite(udid: udid, bundleID: bundleID)
+    }
+
     /// Сырой словарь домена `com.apple.disk_usage`, строками `ключ = значение` (для wipe-probe disk-usage).
     public func rawDiskUsage(udid: String) async throws -> String {
         let dict = try lockdownDictionary(udid: udid, domain: "com.apple.disk_usage")
