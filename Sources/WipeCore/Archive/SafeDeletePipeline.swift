@@ -82,6 +82,7 @@ public struct SafeDeletePipeline: Sendable {
 
     /// Копирует и сверяет элементы, ничего не удаляя. Каждый результат пишется в журнал.
     public func export(_ items: [DeletableItem], archiveRoot: URL) async throws -> PipelineReport {
+        let items = Self.uniqueByIdentifier(items)
         try checkFreeSpace(for: items, archiveRoot: archiveRoot)
         let temp = try TempArea(archiveRoot: archiveRoot)
         defer { temp.remove() }
@@ -102,6 +103,7 @@ public struct SafeDeletePipeline: Sendable {
     }
 
     public func delete(_ items: [DeletableItem], keepCopy: Bool, archiveRoot: URL) async throws -> PipelineReport {
+        let items = Self.uniqueByIdentifier(items)
         var outcomes: [String: Outcome] = [:]
         var copies: [String: ArchivedCopy] = [:]
         let deletable: [DeletableItem]
@@ -145,6 +147,12 @@ public struct SafeDeletePipeline: Sendable {
 
         try await deleteUnits(Self.units(deletable), copies: copies, keepCopy: keepCopy, outcomes: &outcomes)
         return report(items, outcomes)
+    }
+
+    /// Один элемент на identifier (первое вхождение): одно фото может прийти из нескольких находок.
+    static func uniqueByIdentifier(_ items: [DeletableItem]) -> [DeletableItem] {
+        var seen = Set<String>()
+        return items.filter { seen.insert($0.identifier).inserted }
     }
 
     // MARK: - Deletion
@@ -265,7 +273,8 @@ public struct SafeDeletePipeline: Sendable {
         }
 
         do {
-            if let existing = try journal.archivedPath(sha256: localSHA), fm.fileExists(atPath: existing) {
+            if let existing = try journal.archivedPath(sha256: localSHA),
+               Self.isIntactCopy(at: existing, bytes: item.bytes, sha256: localSHA) {
                 return .verified(ArchivedCopy(path: existing, sha256: localSHA))
             }
             try fm.createDirectory(at: item.archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -276,6 +285,17 @@ public struct SafeDeletePipeline: Sendable {
         } catch {
             return .rejected(.failed, note: "сохранение копии: \(error)")
         }
+    }
+
+    /// Уже лежащая копия переиспользуется, только если это обычный файл нужного размера с тем же SHA-256.
+    /// Иначе (удалена, заменена каталогом, изменена) — делается новая копия; старый файл не трогаем.
+    static func isIntactCopy(at path: String, bytes: Int64, sha256: String) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.size] as? NSNumber)?.int64Value == bytes,
+              let sha = try? Hashing.sha256(fileAt: URL(filePath: path))
+        else { return false }
+        return sha == sha256
     }
 
     // MARK: - Helpers
@@ -321,11 +341,10 @@ public struct SafeDeletePipeline: Sendable {
         }
 
         func remove() {
-            let fm = FileManager.default
-            try? fm.removeItem(at: url)
-            let parent = url.deletingLastPathComponent()
-            if (try? fm.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
-                try? fm.removeItem(at: parent)
+            try? FileManager.default.removeItem(at: url)
+            // rmdir атомарно и не удаляет непустой каталог (параллельный прогон).
+            _ = url.deletingLastPathComponent().withUnsafeFileSystemRepresentation { path in
+                path.map { rmdir($0) }
             }
         }
     }

@@ -121,14 +121,18 @@ final class FakePhone: @unchecked Sendable {
     private let deleteReturnsThenThrows: Set<String>
     private let cancelAfterDownload: Set<String>
     private let cancelDuringDelete: Set<String>
+    private let remoteMissing: Set<String>
     private var throwOnNextDelete = false
+    private var _onDelete: (@Sendable ([DeletableItem]) -> Void)?
     private var _downloads = 0
     private var _deleteCalls: [[String]] = []
 
     init(
         contents: [String: Data], remoteOverride: [String: Data], downloadFails: Set<String>,
-        deleteReturnsThenThrows: Set<String>, cancelAfterDownload: Set<String>, cancelDuringDelete: Set<String>
+        deleteReturnsThenThrows: Set<String>, cancelAfterDownload: Set<String>, cancelDuringDelete: Set<String>,
+        remoteMissing: Set<String> = []
     ) {
+        self.remoteMissing = remoteMissing
         self.contents = contents
         self.remoteOverride = remoteOverride
         self.downloadFails = downloadFails
@@ -142,6 +146,11 @@ final class FakePhone: @unchecked Sendable {
     var downloads: Int { lock.withLock { _downloads } }
     /// Идентификаторы каждого вызова `delete` в порядке вызовов.
     var deleteCalls: [[String]] { lock.withLock { _deleteCalls } }
+    /// Вызывается в начале каждого `delete` (до удаления) — чтобы проверить состояние архива в этот момент.
+    var onDelete: (@Sendable ([DeletableItem]) -> Void)? {
+        get { lock.withLock { _onDelete } }
+        set { lock.withLock { _onDelete = newValue } }
+    }
 
     func download(_ item: DeletableItem, to url: URL) async throws {
         let data: Data? = lock.withLock {
@@ -154,6 +163,7 @@ final class FakePhone: @unchecked Sendable {
     }
 
     func remoteSHA256(_ item: DeletableItem) async throws -> String {
+        if remoteMissing.contains(item.identifier) { throw DeviceError.service("not found in DCIM") }
         let data: Data? = lock.withLock { remoteOverride[item.identifier] ?? contents[item.identifier] }
         guard let data else { throw DeviceError.service("not found") }
         let s = Hashing.Streaming()
@@ -163,6 +173,7 @@ final class FakePhone: @unchecked Sendable {
 
     func delete(_ items: [DeletableItem]) async throws -> Set<String> {
         let ids = items.map(\.identifier)
+        onDelete?(items)
         if ids.contains(where: cancelDuringDelete.contains) {
             withUnsafeCurrentTask { $0?.cancel() }
             throw CancellationError()
@@ -197,6 +208,7 @@ struct PipelineEnv {
         deleteReturnsThenThrows: Set<String> = [],
         cancelAfterDownload: Set<String> = [],
         cancelDuringDelete: Set<String> = [],
+        remoteMissing: Set<String> = [],
         bytesOverride: [String: Int64] = [:],
         freeSpace: Int64 = .max,
         deletionOutcome: Outcome = .freed
@@ -208,7 +220,8 @@ struct PipelineEnv {
             contents: contents.mapValues { Data($0.utf8) },
             remoteOverride: remoteOverride.mapValues { Data($0.utf8) },
             downloadFails: downloadFails, deleteReturnsThenThrows: deleteReturnsThenThrows,
-            cancelAfterDownload: cancelAfterDownload, cancelDuringDelete: cancelDuringDelete)
+            cancelAfterDownload: cancelAfterDownload, cancelDuringDelete: cancelDuringDelete,
+            remoteMissing: remoteMissing)
         self.phone = phone
         items = contents.keys.sorted().map { id in
             let name = "\(id).HEIC"

@@ -210,9 +210,100 @@ struct SafeDeletePipelineTests {
         #expect(env.tempLeftovers().isEmpty)
     }
 
+    // MARK: - Review r1
+
+    @Test func duplicateInputIsProcessedOnce() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        let r = try await env.pipeline.delete(env.items + env.items, keepCopy: true, archiveRoot: env.root)
+        #expect(env.phone.deleteCalls == [["a"]])
+        #expect(r == PipelineReport(deleted: ["a"]))
+        #expect(try env.journal.all().count == 1)
+        #expect(env.phone.downloads == 1)
+    }
+
+    @Test func duplicateWithDifferentBytesFirstOccurrenceWins() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        let good = env.items[0]
+        let wrong = DeletableItem(
+            kind: good.kind, identifier: good.identifier, name: good.name, bytes: 4, groupID: nil,
+            archiveURL: good.archiveURL)
+        let r = try await env.pipeline.delete([wrong, good], keepCopy: true, archiveRoot: env.root)
+        #expect(r == PipelineReport(failedVerification: ["a"]))
+        #expect(env.phone.deleteCalls.isEmpty); #expect(env.phone.remaining == ["a"])
+        #expect(try env.journal.all().count == 1)
+    }
+
+    @Test func remoteSHAFailureIsFailedVerification() async throws {
+        let env = PipelineEnv(items: ["a": "AAA", "b": "BBB"], remoteMissing: ["a"])   // нет в DCIM
+        let r = try await env.pipeline.delete(env.items, keepCopy: true, archiveRoot: env.root)
+        #expect(r.failedVerification == ["a"]); #expect(r.deleted == ["b"])
+        #expect(env.phone.remaining == ["a"])
+        #expect(try env.outcomes() == ["a": .failedVerification, "b": .freed])
+    }
+
+    @Test func reuseRejectsCopyModifiedInPlace() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        let old = env.items[0].archiveURL
+        try Data("ZZZ".utf8).write(to: old)   // тот же размер, другое содержимое
+        let fresh = old.deletingLastPathComponent().appending(path: "a (2).HEIC")
+        let freshExistedAtDelete = Box()
+        env.phone.onDelete = { _ in freshExistedAtDelete.set(FileManager.default.fileExists(atPath: fresh.path)) }
+
+        let r = try await env.pipeline.delete(env.items, keepCopy: true, archiveRoot: env.root)
+        #expect(r.deleted == ["a"])
+        #expect(freshExistedAtDelete.value == true)
+        #expect(try Data(contentsOf: old) == Data("ZZZ".utf8))
+        #expect(try Data(contentsOf: fresh) == Data("AAA".utf8))
+        #expect(try env.journal.archivedPath(sha256: sha("AAA")) == fresh.path)
+        let row = try #require(try env.journal.all().first { $0.outcome == .freed })
+        #expect(row.copyPath == fresh.path)
+    }
+
+    @Test func reuseRejectsCopyWithWrongSize() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        let old = env.items[0].archiveURL
+        try Data("AAAA".utf8).write(to: old)
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        let fresh = old.deletingLastPathComponent().appending(path: "a (2).HEIC")
+        #expect(try Data(contentsOf: old) == Data("AAAA".utf8))
+        #expect(try env.journal.archivedPath(sha256: sha("AAA")) == fresh.path)
+    }
+
+    @Test func reuseRejectsDirectoryAtRecordedPath() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        let dir = env.root.appending(path: "dir.HEIC")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try env.journal.recordArchived(sha256: sha("AAA"), path: dir.path)
+        let r = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        #expect(r.exportedOnly == ["a"])
+        #expect(try env.journal.archivedPath(sha256: sha("AAA")) == env.items[0].archiveURL.path)
+        #expect(try Data(contentsOf: env.items[0].archiveURL) == Data("AAA".utf8))
+    }
+
+    @Test func tempParentRemovedOnlyWhenEmpty() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        let tmp = env.root.appending(path: ".wipewipe-tmp")
+        #expect(!FileManager.default.fileExists(atPath: tmp.path))
+        let other = tmp.appending(path: "other-run")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+
     private func sha(_ s: String) -> String {
         let h = Hashing.Streaming()
         h.update(Data(s.utf8))
         return h.finalize()
     }
+}
+
+/// Потокобезопасная ячейка для наблюдений из фейков.
+final class Box: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Bool?
+    var value: Bool? { lock.withLock { _value } }
+    func set(_ v: Bool) { lock.withLock { _value = v } }
 }
