@@ -3,7 +3,7 @@ import Foundation
 import WipeCore
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>>\n".utf8))
+    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>|photos|delete-test <имя файла>>\n".utf8))
     exit(64)
 }
 
@@ -41,9 +41,87 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
     return false
 }
 
+// MARK: Фото (ImageCaptureCore)
+// Колбэки ImageCaptureCore идут через главный run loop. Top-level `await` выполняется на главном
+// акторе, а асинхронный main крутит CFRunLoopRun на главном потоке до выхода — отдельный цикл не нужен.
+
+@MainActor func loadCatalog(_ source: ImageCapturePhotoSource) async throws -> [PhotoItem] {
+    do {
+        return try await source.catalog()
+    } catch {
+        print("ImageCaptureCore видит камер: \(source.browsedCameras.count)")
+        for cam in source.browsedCameras {
+            print("  \(cam.name)  serialNumberString=\(cam.serial ?? "—")  совпадает с UDID: \(cam.matchesUDID ? "да" : "нет")")
+        }
+        throw error
+    }
+}
+
+@MainActor func probePhotos(udid: String, media: any ReadOnlyRemoteFileSystem) async throws {
+    let source = ImageCapturePhotoSource(udid: udid, media: media, deletionMode: DeviceFindings.photoDeletionMode)
+    let items = try await loadCatalog(source)
+    print("UDID: \(udid)")
+    print("serialNumberString: \(source.cameraSerialNumber ?? "—")  совпадает с UDID: да")
+    print("mediaPresentation = originalAssets: \(source.usesOriginalAssets ? "да" : "нет")")
+    print("Удаление (ICCameraDeviceCanDeleteOneFile): \(source.cameraCanDelete ? "да" : "нет")")
+    let total = items.reduce(Int64(0)) { $0 + $1.key.size }
+    print("Файлов: \(items.count), \(fmt(total)); с dcimPath: \(items.filter { $0.dcimPath != nil }.count)")
+    var maxSide = 0, thumbFailures = 0
+    for item in items.prefix(20) {
+        let d = source.diagnostics(for: item)
+        var thumb = "превью: ошибка"
+        do {
+            let img = try await source.deviceThumbnail(for: item, maxPixel: 1024)
+            maxSide = max(maxSide, max(img.width, img.height))
+            thumb = "превью@1024: \(img.width)x\(img.height)"
+        } catch {
+            thumbFailures += 1
+        }
+        print("""
+            \(item.key.name)  \(item.uti)  \(fmt(item.key.size))  \(item.kind.rawValue)  \(item.pixelWidth)x\(item.pixelHeight)
+              groupUUID=\(d?.groupUUID ?? "—") burstUUID=\(d?.burstUUID ?? "—") relatedUUID=\(d?.relatedUUID ?? "—")
+              sidecarFiles=\(d?.sidecars ?? []) pairedRawImage=\(d?.pairedRawImage ?? "—") вложения=\(d?.attachments ?? [])
+              dcimPath=\(item.dcimPath ?? "не найден")  \(thumb)
+            """)
+    }
+    print("Максимальная длинная сторона превью при запросе 1024 px: \(maxSide) px (ошибок: \(thumbFailures))")
+}
+
+/// Удаляет ОДИН файл, имя которого точно ввёл человек, после явного «yes».
+@MainActor func deleteTest(name: String, udid: String, media: any ReadOnlyRemoteFileSystem) async throws {
+    let source = ImageCapturePhotoSource(udid: udid, media: media, deletionMode: DeviceFindings.photoDeletionMode)
+    let items = try await loadCatalog(source)
+    let matches = items.filter { $0.key.name == name }
+    guard matches.count == 1, let item = matches.first else {
+        print(matches.isEmpty ? "нет файла с именем «\(name)»" : "имя неоднозначно: \(matches.count) файлов «\(name)»")
+        exit(1)
+    }
+    print("Будет удалён 1 файл с iPhone через ImageCaptureCore:")
+    print("  \(item.key.name)  \(fmt(item.key.size))  создан \(item.key.created)  \(item.uti)  dcimPath=\(item.dcimPath ?? "—")")
+    let partners = expandGroups([item], in: items).filter { $0.key != item.key }
+    if !partners.isEmpty {
+        print("Внимание: файл в группе с \(partners.map(\.key.name)); они НЕ удаляются.")
+    }
+    print("Введите yes, чтобы удалить: ", terminator: "")
+    fflush(stdout)
+    guard readLine() == "yes" else {
+        print("отменено")
+        exit(1)
+    }
+    let deleted = try await source.delete([item])
+    guard deleted.contains(item.key) else {
+        print("не удалён: \(item.key.name)")
+        exit(1)
+    }
+    print("удалён: \(item.key.name). Проверьте на iPhone альбом «Недавно удалённые» и запишите итог в docs/device-findings.md.")
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
-guard let command = args.first, ["info", "pair", "disk-usage", "ls-dcim", "docs"].contains(command) else { usage() }
+guard let command = args.first,
+      ["info", "pair", "disk-usage", "ls-dcim", "docs", "photos", "delete-test"].contains(command)
+else { usage() }
 if command == "docs" && args.count < 2 { usage() }
+if command == "delete-test" && (args.count != 2 || args[1].isEmpty) { usage() }
 
 let bridge = IMDBridge()
 do {
@@ -66,6 +144,10 @@ do {
         let fs = try await bridge.appDocuments(udid: udid, bundleID: args[1])
         var printed = 0
         _ = try await walk(fs, "/Documents", depth: 0, limit: .max, printed: &printed)
+    case "photos":
+        try await probePhotos(udid: udid, media: try await bridge.mediaReadOnly(udid: udid))
+    case "delete-test":
+        try await deleteTest(name: args[1], udid: udid, media: try await bridge.mediaReadOnly(udid: udid))
     default:
         print(try await bridge.rawDiskUsage(udid: udid))
     }

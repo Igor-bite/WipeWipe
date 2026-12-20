@@ -1,0 +1,23 @@
+import Foundation
+import WipeCore
+
+extension PhotoItem {
+    /// Единственный фикстурный конструктор `PhotoItem` для тестов; все параметры со значениями по умолчанию.
+    static func fixture(
+        name: String = "IMG_0001.HEIC",
+        size: Int64 = 1_000,
+        created: Date = Date(timeIntervalSince1970: 1_700_000_000),
+        dcimPath: String? = nil,
+        uti: String = "public.heic",
+        pixelWidth: Int = 4032,
+        pixelHeight: Int = 3024,
+        durationSeconds: Double? = nil,
+        group: String? = nil,
+        kind: PhotoKind = .photo
+    ) -> PhotoItem {
+        PhotoItem(
+            key: PhotoKey(name: name, size: size, created: created),
+            dcimPath: dcimPath, uti: uti, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
+            durationSeconds: durationSeconds, groupID: group, kind: kind)
+    }
+}
