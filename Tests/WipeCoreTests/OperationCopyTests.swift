@@ -3,6 +3,12 @@ import Testing
 @testable import WipeCore
 
 struct OperationCopyTests {
+    @Test func findingsTexts() {
+        #expect(RussianCopy.basketSummary(count: 3, bytes: 4_500_000) == "В подборке: 3 фото, 4,5\u{A0}МБ")
+        #expect(RussianCopy.canFree(2_000_000_000) == "можно освободить 2\u{A0}ГБ")
+        #expect(RussianCopy.analysisProgress(done: 12, total: 340) == "Анализ: 12 из 340")
+    }
+
     @Test func deleteSummaryBasic() {
         let r = PipelineReport(deleted: ["a", "b"], failedVerification: ["c"])
         #expect(RussianCopy.deleteSummary(r) == "Удалено 2, не прошли сверку 1 — оставлены на iPhone")

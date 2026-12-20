@@ -45,6 +45,14 @@ struct IndexStoreTests {
         #expect(try s.missing([k]) == [k])
     }
 
+    @Test func analysesForKeysSkipsUnknownAndStale() throws {
+        let s = try IndexStore.inMemory()
+        let k1 = PhotoKey.fixture("1"), k2 = PhotoKey.fixture("2"), k3 = PhotoKey.fixture("3")
+        try s.put(k1, .fixture(blurVariance: 1))
+        try s.put(k3, .fixture(version: ImagePrimitives.analysisVersion - 1))
+        #expect(try s.analyses(for: [k1, k2, k3]) == [k1: .fixture(blurVariance: 1)])
+    }
+
     @Test func legacyJSONWithoutVersionDecodesAsVersionZero() throws {
         let json = #"{"dHash":1,"featurePrint":"AQID","blurVariance":2,"overallScore":0.5,"isUtility":false}"#
         let a = try JSONDecoder().decode(PhotoAnalysis.self, from: Data(json.utf8))

@@ -69,6 +69,21 @@ extension RussianCopy {
         "\(count) фото, \(bytes(b))"
     }
 
+    /// «В подборке: N фото, X» — панель подборки находок.
+    public static func basketSummary(count: Int, bytes b: Int64) -> String {
+        "В подборке: " + photosTotal(count: count, bytes: b)
+    }
+
+    /// «можно освободить X» — в заголовке группы находок.
+    public static func canFree(_ b: Int64) -> String {
+        "можно освободить \(bytes(b))"
+    }
+
+    /// «Анализ: N из M» — в тулбаре, пока идёт анализ.
+    public static func analysisProgress(done: Int, total: Int) -> String {
+        "Анализ: \(done) из \(total)"
+    }
+
     private static func files(_ n: Int) -> String {
         "\(n) \(plural(n, "файл", "файла", "файлов"))"
     }

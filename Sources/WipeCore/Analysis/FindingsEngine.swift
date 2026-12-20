@@ -25,7 +25,7 @@ public struct FindingGroup: Identifiable, Sendable, Equatable {
 }
 
 public enum FindingsEngine {
-    private static func isVideoUTI(_ uti: String) -> Bool {
+    static func isVideoUTI(_ uti: String) -> Bool {
         UTType(uti)?.conforms(to: .movie) ?? uti.hasPrefix("com.apple.quicktime")
     }
 

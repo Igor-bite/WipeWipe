@@ -26,27 +26,13 @@ struct PhotosView: View {
             .navigationTitle("Фото")
             .toolbar { toolbar }
             .safeAreaInset(edge: .bottom) { footer }
-            .task(id: loadTrigger) { await model.loadPhotos() }
+            .task(id: model.photosLoadTrigger) { await model.loadPhotos() }
             .onChange(of: model.photos, initial: true) { resort() }
             .onChange(of: sort) { resort() }
-            .sheet(isPresented: $showDeletion) { deletionSheet }
-            .alert(
-                model.photoOperationResult?.title ?? "",
-                isPresented: Binding(
-                    get: { model.photoOperationResult != nil },
-                    set: { if !$0 { model.photoOperationResult = nil } }),
-                presenting: model.photoOperationResult
-            ) { _ in
-                Button("OK") { model.photoOperationResult = nil }
-            } message: { result in
-                Text(result.message)
+            .sheet(isPresented: $showDeletion) {
+                PhotoDeletionSheet(model: model, chosen: expandedSelection, keepCopy: $keepCopy)
             }
-    }
-
-    /// Каталог грузится, когда камера iPhone стала доступна (и при смене iPhone).
-    private var loadTrigger: String? {
-        guard model.currentPhotoBackend != nil, let udid = model.deviceInfo?.udid else { return nil }
-        return udid
+            .photoOperationAlert(model)
     }
 
     private func resort() {
@@ -160,18 +146,48 @@ struct PhotosView: View {
     private func total(_ items: [PhotoItem]) -> Int64 {
         items.reduce(0) { $0 + $1.key.size }
     }
+}
 
-    // MARK: Удаление
+extension AppModel {
+    /// Каталог грузится, когда камера iPhone стала доступна (и при смене iPhone).
+    var photosLoadTrigger: String? {
+        guard currentPhotoBackend != nil, let udid = deviceInfo?.udid else { return nil }
+        return udid
+    }
+}
 
-    private var deletionSheet: some View {
-        let chosen = expandedSelection
+/// Подтверждение удаления фото (общее для «Все» и находок): `chosen` уже расширен до целых групп;
+/// подтверждение идёт в `AppModel.deletePhotos` — единственный путь удаления фото.
+struct PhotoDeletionSheet: View {
+    let model: AppModel
+    let chosen: [PhotoItem]
+    @Binding var keepCopy: Bool
+
+    var body: some View {
         let mode = model.currentPhotoBackend?.source.deletionMode ?? DeviceFindings.photoDeletionMode
-        return DeletionSheet(
-            title: RussianCopy.deletePhotos(count: chosen.count, bytes: total(chosen)),
+        DeletionSheet(
+            title: RussianCopy.deletePhotos(count: chosen.count, bytes: chosen.reduce(0) { $0 + $1.key.size }),
             warning: RussianCopy.photoDeletionWarning(mode),
             keepCopy: $keepCopy,
             confirmDisabledReason: RussianCopy.confirmDisabledReason(keepCopy: keepCopy, archiveRoot: model.settings.archiveRoot),
             onConfirm: { model.deletePhotos(chosen, keepCopy: keepCopy) })
+    }
+}
+
+extension View {
+    /// Alert со сводкой последней операции над фото.
+    func photoOperationAlert(_ model: AppModel) -> some View {
+        alert(
+            model.photoOperationResult?.title ?? "",
+            isPresented: Binding(
+                get: { model.photoOperationResult != nil },
+                set: { if !$0 { model.photoOperationResult = nil } }),
+            presenting: model.photoOperationResult
+        ) { _ in
+            Button("OK") { model.photoOperationResult = nil }
+        } message: { result in
+            Text(result.message)
+        }
     }
 }
 
@@ -182,39 +198,22 @@ private struct PhotoCell: View {
     let loader: ThumbnailLoader
     let source: (any PhotoSource)?
 
-    @State private var image: CGImage?
-
     var body: some View {
         VStack(spacing: 4) {
-            ZStack(alignment: .bottomLeading) {
-                Rectangle().fill(.quaternary)
-                if let image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: item.kind == .video ? "video" : "photo")
-                        .font(.title)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            PhotoThumbnail(item: item, loader: loader, source: source)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 3)
                 }
-                badge.padding(5)
-            }
-            .frame(width: 128, height: 128)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 3)
-            }
-            .overlay(alignment: .topTrailing) {
-                if selected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, Color.accentColor)
-                        .font(.title3)
-                        .padding(5)
+                .overlay(alignment: .topTrailing) {
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, Color.accentColor)
+                            .font(.title3)
+                            .padding(5)
+                    }
                 }
-            }
             Text(RussianCopy.bytes(item.key.size))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -223,6 +222,34 @@ private struct PhotoCell: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(item.key.name), \(RussianCopy.bytes(item.key.size))")
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+    }
+}
+
+/// Превью 128×128 (или заглушка) со значком видео/Live Photo; грузится через `ThumbnailLoader`.
+struct PhotoThumbnail: View {
+    let item: PhotoItem
+    let loader: ThumbnailLoader
+    let source: (any PhotoSource)?
+
+    @State private var image: CGImage?
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Rectangle().fill(.quaternary)
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: item.kind == .video ? "video" : "photo")
+                    .font(.title)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            badge.padding(5)
+        }
+        .frame(width: 128, height: 128)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
         .task(id: item.key) {
             image = loader.cached(item)
             guard image == nil, let source else { return }
@@ -260,7 +287,9 @@ private struct PhotoCell: View {
 final class ThumbnailLoader {
     private let cache = NSCache<NSString, CGImage>()
     private var failed: Set<String> = []
-    private let limiter = ConcurrencyLimiter(limit: 4)
+    /// Единственный лимит запросов изображений к iPhone: превью сетки, анализ и крупный просмотр делят
+    /// одни 4 слота (очередь FIFO), поэтому ImageCaptureCore никогда не получает больше 4 запросов сразу.
+    let limiter = ConcurrencyLimiter(limit: 4)
 
     init() {
         cache.countLimit = 3000
@@ -289,5 +318,10 @@ final class ThumbnailLoader {
 
     func forgetFailures() {
         failed.removeAll()
+    }
+
+    /// Крупный просмотр (без кэша), через тот же лимит.
+    func preview(_ item: PhotoItem, from source: any PhotoSource, maxPixel: Int = 2048) async throws -> CGImage {
+        try await limiter.run { try await source.analysisImage(for: item, maxPixel: maxPixel) }
     }
 }

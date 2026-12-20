@@ -43,6 +43,26 @@ public final class IndexStore: Sendable {
         return a.version == ImagePrimitives.analysisVersion ? a : nil
     }
 
+    /// Актуальные по версии записи для `keys` одним чтением; неизвестные и устаревшие пропускаются.
+    public func analyses(for keys: [PhotoKey]) throws -> [PhotoKey: PhotoAnalysis] {
+        let wanted = Dictionary(keys.map { ($0.description, $0) }, uniquingKeysWith: { a, _ in a })
+        let rows: [(String, Data)] = try queue.read { db in
+            try Row.fetchAll(db, sql: "SELECT key, json FROM photo_analysis").compactMap { row in
+                let key: String = row["key"]
+                return wanted[key] == nil ? nil : (key, row["json"])
+            }
+        }
+        let decoder = JSONDecoder()
+        var result: [PhotoKey: PhotoAnalysis] = [:]
+        for (key, json) in rows {
+            guard let k = wanted[key], let a = try? decoder.decode(PhotoAnalysis.self, from: json),
+                a.version == ImagePrimitives.analysisVersion
+            else { continue }
+            result[k] = a
+        }
+        return result
+    }
+
     public func put(_ key: PhotoKey, _ a: PhotoAnalysis) throws {
         let json = try JSONEncoder().encode(a)
         try queue.write { db in

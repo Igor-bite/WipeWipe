@@ -6,6 +6,19 @@ import WipeCore
 enum PhotoFilter: Hashable, CaseIterable {
     case all, duplicates, similar, blurry, screenshots, utility, largeVideos
 
+    /// Вид находок подпункта; nil — «Все».
+    var findingKind: FindingKind? {
+        switch self {
+        case .all: nil
+        case .duplicates: .duplicates
+        case .similar: .similar
+        case .blurry: .blurry
+        case .screenshots: .screenshots
+        case .utility: .utility
+        case .largeVideos: .largeVideos
+        }
+    }
+
     var title: String {
         switch self {
         case .all: "Все"
@@ -30,7 +43,12 @@ final class AppModel {
     /// nil, если журнал не открылся (см. `journalError`): приложение остаётся пригодным для просмотра.
     let journal: JournalStore?
     let journalError: String?
-    var settings: AppSettings { didSet { settings.save() } }
+    var settings: AppSettings {
+        didSet {
+            settings.save()
+            analysis.setLargeVideoBytes(settings.largeVideoBytes)
+        }
+    }
     var storage: StorageInfo?
     var photoBytes: Int64?
     var appBytes: Int64?
@@ -47,8 +65,12 @@ final class AppModel {
     /// Сводка последней операции (показывается alert'ом).
     var photoOperationResult: PhotoOperationResult?
 
-    /// Превью сетки: кэш в памяти + не больше 4 запросов к iPhone одновременно.
-    @ObservationIgnored let thumbnails = ThumbnailLoader()
+    /// Превью сетки: кэш в памяти + не больше 4 запросов к iPhone одновременно (общий лимит с анализом).
+    @ObservationIgnored let thumbnails: ThumbnailLoader
+    /// Анализ фото и находки; без индекса (`index.sqlite` не открылся) — недоступен, остальное работает.
+    let analysis: AnalysisRunner
+    /// Подборка к удалению из находок.
+    let basket = DeletionBasket()
     @ObservationIgnored var photoTask: Task<Void, Never>?
     @ObservationIgnored private var photosLoadTask: Task<Void, Never>?
     @ObservationIgnored private var photosReloadRequested = false
@@ -60,7 +82,8 @@ final class AppModel {
     init() {
         let bridge = IMDBridge()
         self.bridge = bridge
-        self.settings = AppSettings.load()
+        let settings = AppSettings.load()
+        self.settings = settings
         do {
             let dir = try AppPaths.applicationSupport()
             journal = try JournalStore(url: dir.appending(path: "journal.sqlite"))
@@ -69,13 +92,34 @@ final class AppModel {
             journal = nil
             journalError = "Журнал недоступен: \(error.localizedDescription)"
         }
-        // Замыкание ссылается на модель через Box, чтобы не захватывать self до завершения init.
+        // Замыкания ссылаются на модель через Box, чтобы не захватывать self до завершения init.
         let box = Box()
+        let thumbnails = ThumbnailLoader()
+        self.thumbnails = thumbnails
+        var config = AnalysisConfig.default
+        config.largeVideoBytes = settings.largeVideoBytes
+        let index: IndexStore?
+        let indexError: String?
+        do {
+            index = try IndexStore(url: try AppPaths.applicationSupport().appending(path: "index.sqlite"))
+            indexError = nil
+        } catch {
+            index = nil
+            indexError = "Анализ недоступен: индекс не открылся (\(error.localizedDescription))"
+        }
+        let maxPixel = config.analysisMaxPixel
+        let limiter = thumbnails.limiter
+        analysis = AnalysisRunner(index: index, unavailableReason: indexError, config: config) { item in
+            guard let source = await MainActor.run(body: { box.model?.currentPhotoBackend?.source }) else {
+                throw DeviceError.disconnected
+            }
+            return try await limiter.run { try await source.analysisImage(for: item, maxPixel: maxPixel) }
+        }
         session = DeviceSession(bridge: bridge, cameraStatus: { udid in box.model?.cameraStatus(for: udid) ?? .absent })
         box.model = self
     }
 
-    private final class Box { weak var model: AppModel? }
+    @MainActor private final class Box { weak var model: AppModel? }
 
     /// Камера ImageCaptureCore + DCIM только для чтения (сверка копий) одного iPhone.
     struct PhotoBackend {
@@ -122,6 +166,8 @@ final class AppModel {
         }
         if photosUDID != nil, photosUDID != deviceInfo?.udid {
             photos = []; photosUDID = nil; photosError = nil; photoBytes = nil
+            analysis.reset()
+            basket.reset()
         }
     }
 
@@ -201,6 +247,12 @@ final class AppModel {
         await task.value
     }
 
+    /// Загружает каталог, если для текущего iPhone он ещё не загружен (и не грузится).
+    func loadPhotosIfNeeded() async {
+        guard let udid = deviceInfo?.udid, photosUDID != udid, !photosLoading else { return }
+        await loadPhotos()
+    }
+
     private func loadPhotosOnce() async {
         guard let udid = deviceInfo?.udid, let backend = currentPhotoBackend else { return }
         thumbnails.forgetFailures()
@@ -211,6 +263,8 @@ final class AppModel {
             photosUDID = udid
             photoBytes = items.reduce(0) { $0 + $1.key.size }
             photosError = nil
+            basket.update(catalog: items)
+            analysis.start(photos: items)
         } catch {
             guard deviceInfo?.udid == udid else { return }
             photosError = "Не удалось прочитать фото: \(RussianCopy.operationError(error))"

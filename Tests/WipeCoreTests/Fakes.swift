@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Synchronization
 import WipeCore
 
 final class FakeBridge: DeviceBridging, @unchecked Sendable {
@@ -319,5 +320,59 @@ final class FakePhotoSource: PhotoSource, @unchecked Sendable {
             for k in deleted { contents[k] = nil; attachments[k] = nil }
             return deleted
         }
+    }
+}
+
+/// Поставщик изображений и анализатор для `AnalysisPipeline`: считает вызовы и одновременные запросы,
+/// умеет падать на выбранных именах и «зависать» (до отмены) после первых `fastCalls` вызовов.
+final class FakeAnalyzer: Sendable {
+    struct State {
+        var imageCalls: [String] = []
+        var inFlight = 0
+        var peak = 0
+    }
+
+    let state = Mutex(State())
+    /// Имена, на которых `imageFor` бросает ошибку.
+    let failImage: Set<String>
+    /// Имена, на которых `analyze` бросает ошибку (изображение помечается шириной 2).
+    let failAnalyze: Set<String>
+    /// Сколько первых вызовов `imageFor` отвечают сразу; остальные спят до отмены. nil — все с задержкой `delay`.
+    let fastCalls: Int?
+    let delay: Duration
+
+    struct Failure: Error {}
+
+    init(failImage: Set<String> = [], failAnalyze: Set<String> = [], fastCalls: Int? = nil, delay: Duration = .milliseconds(5)) {
+        self.failImage = failImage
+        self.failAnalyze = failAnalyze
+        self.fastCalls = fastCalls
+        self.delay = delay
+    }
+
+    var imageCalls: [String] { state.withLock { $0.imageCalls } }
+    var peak: Int { state.withLock { $0.peak } }
+
+    @Sendable func image(for item: PhotoItem) async throws -> CGImage {
+        let n = state.withLock {
+            $0.imageCalls.append(item.key.name)
+            $0.inFlight += 1
+            $0.peak = max($0.peak, $0.inFlight)
+            return $0.imageCalls.count
+        }
+        defer { state.withLock { $0.inFlight -= 1 } }
+        if let fastCalls {
+            if n > fastCalls { try await Task.sleep(for: .seconds(60)) }
+        } else {
+            try await Task.sleep(for: delay)
+        }
+        if failImage.contains(item.key.name) { throw Failure() }
+        // Ширина 2 — сигнал анализатору упасть; dHash кодируется высотой (одинаковая высота — «дубли»).
+        return TestImages.solid(width: failAnalyze.contains(item.key.name) ? 2 : 1, height: 1)
+    }
+
+    @Sendable func analyze(_ image: CGImage) async throws -> PhotoAnalysis {
+        if image.width == 2 { throw Failure() }
+        return .fixture(dHash: UInt64(image.height))
     }
 }
