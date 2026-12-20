@@ -6,10 +6,28 @@ final class FakeBridge: DeviceBridging, @unchecked Sendable {
     var infoResult: Result<DeviceInfo, DeviceError> = .failure(.notFound)
     var pairingResult: Result<Void, DeviceError> = .success(())
     var storageResult: Result<StorageInfo, DeviceError> = .failure(.notFound)
+    /// Удобство для тестов состояния: ошибка info(); nil — вернуть infoResult.
+    var infoError: DeviceError?
+    /// Ответы info() по UDID (для нескольких устройств); иначе infoResult.
+    var infos: [String: DeviceInfo] = [:]
+    private(set) var pairingCalls: [String] = []
+
+    init() {}
+    init(udids: [String], info: DeviceInfo) {
+        self.udids = udids
+        self.infoResult = .success(info)
+    }
 
     func listUDIDs() async throws -> [String] { udids }
-    func info(udid: String) async throws -> DeviceInfo { try infoResult.get() }
-    func requestPairing(udid: String) async throws { try pairingResult.get() }
+    func info(udid: String) async throws -> DeviceInfo {
+        if let infoError { throw infoError }
+        if let i = infos[udid] { return i }
+        return try infoResult.get()
+    }
+    func requestPairing(udid: String) async throws {
+        pairingCalls.append(udid)
+        try pairingResult.get()
+    }
     func storage(udid: String) async throws -> StorageInfo { try storageResult.get() }
 
     var media = FakeRemoteFS()
