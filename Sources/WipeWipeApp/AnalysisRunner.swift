@@ -17,7 +17,11 @@ final class AnalysisRunner {
     private(set) var progress: (done: Int, total: Int)?
     /// Сколько фото последнего прогона не удалось проанализировать (повтор — при следующем прогоне).
     private(set) var skipped = 0
-    private(set) var findings: [FindingGroup] = []
+    private(set) var findings: [FindingGroup] = [] { didSet { onFindings?(findings) } }
+    /// Сбой последнего прогона или пересчёта находок («Ошибка анализа: …»); nil — сбоя нет.
+    private(set) var lastError: String?
+    /// Вызывается при каждом применении находок (сверка подборки).
+    @ObservationIgnored var onFindings: (([FindingGroup]) -> Void)?
     /// Почему анализ недоступен совсем (индекс не открылся); nil — доступен.
     let unavailableReason: String?
 
@@ -58,6 +62,7 @@ final class AnalysisRunner {
         phase = .running
         progress = (0, 0)
         skipped = 0
+        lastError = nil
         lastRecomputeAt = 0
         refreshFindings()  // сразу показать то, что уже есть в индексе
         let pipeline = AnalysisPipeline(index: index, imageFor: imageFor)
@@ -70,8 +75,10 @@ final class AnalysisRunner {
             phase = .finished
             progress = nil
         } catch {
-            // Отмена (или сбой чтения индекса): уже записанное остаётся; состояние сбрасывает тот, кто отменил.
+            // Уже записанное остаётся в индексе. Отменённый извне прогон состояние не трогает (его сбросил
+            // тот, кто отменил); иначе это сбой (например, чтения индекса) — показать его.
             guard gen == generation else { return }
+            if !(error is CancellationError) { lastError = Self.errorText(error) }
             phase = .idle
             progress = nil
         }
@@ -91,7 +98,12 @@ final class AnalysisRunner {
         cancel()
         photos = []
         findings = []
+        lastError = nil
         phase = .idle
+    }
+
+    private static func errorText(_ error: any Error) -> String {
+        "Ошибка анализа: \(RussianCopy.operationError(error))"
     }
 
     func setLargeVideoBytes(_ bytes: Int64) {
@@ -132,12 +144,15 @@ final class AnalysisRunner {
         guard let index else { return }
         computeSeq += 1
         let seq = computeSeq, gen = generation, photos = photos, config = config
-        let groups = await Task.detached(priority: .utility) {
-            try? FindingsEngine.build(photos: photos, index: index, config: config)
+        let result = await Task.detached(priority: .utility) {
+            Result { try FindingsEngine.build(photos: photos, index: index, config: config) }
         }.value
-        guard let groups, gen == generation, seq > appliedSeq else { return }
+        guard gen == generation, seq > appliedSeq else { return }
         appliedSeq = seq
-        findings = groups
+        switch result {
+        case .success(let groups): findings = groups
+        case .failure(let error): lastError = Self.errorText(error)  // прежние находки остаются
+        }
     }
 }
 
@@ -146,6 +161,9 @@ final class AnalysisRunner {
 final class DeletionBasket {
     private var basket = PhotoBasket() { didSet { recount() } }
     private var catalog: [PhotoItem] = []
+    private var findings: [FindingGroup] = []
+    /// Виды, экраны которых человек открывал: их предложения отмечаются автоматически.
+    private var shownKinds: Set<FindingKind> = []
     /// Ровно то, что удалится (с парами Live Photo), и его размер.
     private(set) var items: [PhotoItem] = []
     private(set) var bytes: Int64 = 0
@@ -157,7 +175,19 @@ final class DeletionBasket {
     func add(_ keys: some Sequence<PhotoKey>) { basket.add(keys) }
     func remove(_ keys: some Sequence<PhotoKey>) { basket.remove(keys) }
     func clear() { basket.clear() }
-    func suggest(_ groups: [FindingGroup]) { basket.suggest(groups) }
+    func allMarked(_ group: FindingGroup) -> Bool { basket.allMarked(group) }
+
+    /// Свежие находки: сверка автоматических отметок (устаревшие и ставшие «оставить» снимаются).
+    func apply(findings: [FindingGroup]) {
+        self.findings = findings
+        basket.apply(findings, suggestFor: shownKinds)
+    }
+
+    /// Экран вида открыт: его предложения отмечаются (сейчас и при следующих пересчётах).
+    func show(_ kind: FindingKind) {
+        guard shownKinds.insert(kind).inserted else { return }
+        basket.apply(findings, suggestFor: shownKinds)
+    }
 
     /// Новый каталог (после загрузки или удаления): пропавшее из каталога уходит из подборки.
     func update(catalog: [PhotoItem]) {
@@ -168,6 +198,8 @@ final class DeletionBasket {
     /// Другой iPhone: подборка и память о предложениях — с нуля.
     func reset() {
         catalog = []
+        findings = []
+        shownKinds = []
         basket = PhotoBasket()
     }
 

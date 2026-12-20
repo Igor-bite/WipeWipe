@@ -11,7 +11,7 @@ struct PhotosView: View {
     @State private var sort: PhotoSortOrder = .date
     @State private var sorted: [PhotoItem] = []
     @State private var selection: Set<PhotoKey> = []
-    @State private var showDeletion = false
+    @State private var deletion: PhotoDeletionRequest?
     @State private var keepCopy = true
 
     private var busy: Bool { model.photoOperation != nil }
@@ -29,8 +29,8 @@ struct PhotosView: View {
             .task(id: model.photosLoadTrigger) { await model.loadPhotos() }
             .onChange(of: model.photos, initial: true) { resort() }
             .onChange(of: sort) { resort() }
-            .sheet(isPresented: $showDeletion) {
-                PhotoDeletionSheet(model: model, chosen: expandedSelection, keepCopy: $keepCopy)
+            .sheet(item: $deletion) { request in
+                PhotoDeletionSheet(model: model, chosen: request.items, keepCopy: $keepCopy)
             }
             .photoOperationAlert(model)
     }
@@ -106,7 +106,7 @@ struct PhotosView: View {
         ToolbarItem {
             Button {
                 keepCopy = true
-                showDeletion = true
+                deletion = PhotoDeletionRequest(items: expandedSelection)
             } label: {
                 Label("Удалить…", systemImage: "trash")
             }
@@ -154,6 +154,13 @@ extension AppModel {
         guard currentPhotoBackend != nil, let udid = deviceInfo?.udid else { return nil }
         return udid
     }
+}
+
+/// Снимок набора к удалению на момент нажатия «Удалить…»: лист и удаление работают только с ним,
+/// даже если выбор/подборка меняются, пока лист открыт.
+struct PhotoDeletionRequest: Identifiable {
+    let id = UUID()
+    let items: [PhotoItem]
 }
 
 /// Подтверждение удаления фото (общее для «Все» и находок): `chosen` уже расширен до целых групп;

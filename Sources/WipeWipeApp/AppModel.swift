@@ -78,6 +78,8 @@ final class AppModel {
     @ObservationIgnored private var pendingSources: Set<String> = []
     @ObservationIgnored private var storageTask: Task<Void, Never>?
     @ObservationIgnored private var lastReadyUDID: String?
+    /// iPhone, для которого загружен каталог анализа и подборки (переживает блокировку).
+    @ObservationIgnored private var analyzedUDID: String?
 
     init() {
         let bridge = IMDBridge()
@@ -117,6 +119,7 @@ final class AppModel {
         }
         session = DeviceSession(bridge: bridge, cameraStatus: { udid in box.model?.cameraStatus(for: udid) ?? .absent })
         box.model = self
+        analysis.onFindings = { [basket] in basket.apply(findings: $0) }
     }
 
     @MainActor private final class Box { weak var model: AppModel? }
@@ -166,6 +169,12 @@ final class AppModel {
         }
         if photosUDID != nil, photosUDID != deviceInfo?.udid {
             photos = []; photosUDID = nil; photosError = nil; photoBytes = nil
+        }
+        switch analysisStateAction(for: session.state, analyzedUDID: analyzedUDID) {
+        case .keep: break
+        case .cancel: analysis.cancel()
+        case .reset:
+            analyzedUDID = nil
             analysis.reset()
             basket.reset()
         }
@@ -259,12 +268,16 @@ final class AppModel {
         do {
             let items = try await backend.source.catalog()
             guard deviceInfo?.udid == udid else { return }
+            // Тот же набор фото того же iPhone и анализ уже идёт/закончен — не перезапускать.
+            let unchanged = analyzedUDID == udid && analysis.phase != .idle
+                && Set(items.map(\.key)) == Set(photos.map(\.key))
             photos = items
             photosUDID = udid
             photoBytes = items.reduce(0) { $0 + $1.key.size }
             photosError = nil
             basket.update(catalog: items)
-            analysis.start(photos: items)
+            analyzedUDID = udid
+            if !unchanged { analysis.start(photos: items) }
         } catch {
             guard deviceInfo?.udid == udid else { return }
             photosError = "Не удалось прочитать фото: \(RussianCopy.operationError(error))"

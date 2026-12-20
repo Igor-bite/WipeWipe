@@ -110,4 +110,18 @@ private let info = DeviceInfo(udid: "U", name: "iPhone", productType: "iPhone16,
         for _ in 0..<100 { await Task.yield() }
         #expect(s.state == .noDevice)
     }
+
+    @Test func analysisResetOnlyOnRealDeviceChange() {
+        let other = DeviceInfo(udid: "V", name: "iPad", productType: "iPad1,1", iosVersion: "26.0")
+        #expect(analysisStateAction(for: .noDevice, analyzedUDID: "U") == .reset)
+        #expect(analysisStateAction(for: .choose([info, other]), analyzedUDID: "U") == .reset)
+        #expect(analysisStateAction(for: .ready(other, photosAvailable: true), analyzedUDID: "U") == .reset)
+        // Временные состояния того же iPhone: остановить анализ, подборку и находки не трогать.
+        for state: DeviceState in [.locked, .notTrusted, .pairingPending, .failed("x")] {
+            #expect(analysisStateAction(for: state, analyzedUDID: "U") == .cancel)
+        }
+        #expect(analysisStateAction(for: .ready(info, photosAvailable: true), analyzedUDID: "U") == .keep)
+        #expect(analysisStateAction(for: .ready(info, photosAvailable: false), analyzedUDID: "U") == .keep)
+        #expect(analysisStateAction(for: .ready(info, photosAvailable: true), analyzedUDID: nil) == .keep)
+    }
 }

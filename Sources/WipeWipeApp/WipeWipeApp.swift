@@ -37,9 +37,16 @@ struct RootView: View {
                         Text(RussianCopy.analysisProgress(done: p.done, total: p.total))
                             .monospacedDigit()
                     }
-                    .help(model.analysis.skipped > 0
-                        ? "Не удалось проанализировать: \(model.analysis.skipped) (повтор при следующем подключении)"
-                        : "Анализ фото iPhone")
+                    .help(model.analysis.lastError
+                        ?? (model.analysis.skipped > 0
+                            ? "Не удалось проанализировать: \(model.analysis.skipped) (повтор при следующем подключении)"
+                            : "Анализ фото iPhone"))
+                }
+            } else if let error = model.analysis.lastError {
+                ToolbarItem {
+                    Label("Ошибка анализа", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .help(error)
                 }
             }
             ToolbarItem {

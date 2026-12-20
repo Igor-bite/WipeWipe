@@ -5,9 +5,12 @@ import Testing
 
 struct PhotoBasketTests {
     private static let a = PhotoKey.fixture("a"), b = PhotoKey.fixture("b"), c = PhotoKey.fixture("c")
+    private static let all: Set<FindingKind> = Set(FindingKind.allCases)
 
     private static func group(_ kind: FindingKind, _ members: [PhotoKey], keep: PhotoKey?) -> FindingGroup {
-        FindingGroup(id: "\(kind.rawValue):x", kind: kind, members: members, keep: keep, suggestedDeleteBytes: 0)
+        FindingGroup(
+            id: "\(kind.rawValue):\((keep ?? members[0]).description)", kind: kind, members: members, keep: keep,
+            suggestedDeleteBytes: 0)
     }
 
     @Test func suggestionsOnlyForDuplicatesAndSimilar() {
@@ -34,30 +37,85 @@ struct PhotoBasketTests {
         #expect(basket.keys.isEmpty)
     }
 
-    @Test func suggestMarksNonKeepMembers() {
+    @Test func applyMarksNonKeepMembersOfShownKindsOnly() {
         var basket = PhotoBasket()
-        basket.suggest([Self.group(.duplicates, [Self.a, Self.b, Self.c], keep: Self.a)])
-        #expect(basket.keys == [Self.b, Self.c])
+        let dup = Self.group(.duplicates, [Self.a, Self.b], keep: Self.a)
+        let sim = Self.group(.similar, [Self.c, PhotoKey.fixture("d")], keep: Self.c)
+        basket.apply([dup, sim], suggestFor: [.duplicates])
+        #expect(basket.keys == [Self.b])
+        basket.apply([dup, sim], suggestFor: [.duplicates, .similar])
+        #expect(basket.keys == [Self.b, PhotoKey.fixture("d")])
     }
 
-    @Test func suggestDoesNotRemarkWhatUserUnmarkedOrCleared() {
+    @Test func userUnmarkedOrClearedIsNeverRemarked() {
         var basket = PhotoBasket()
         let g = Self.group(.similar, [Self.a, Self.b, Self.c], keep: Self.a)
-        basket.suggest([g])
+        basket.apply([g], suggestFor: Self.all)
         basket.toggle(Self.b)
-        basket.suggest([g])
+        basket.apply([g], suggestFor: Self.all)
         #expect(basket.keys == [Self.c])
         basket.clear()
-        basket.suggest([g])
+        basket.apply([g], suggestFor: Self.all)
+        #expect(basket.keys.isEmpty)
+        basket.add([Self.b])
+        basket.remove([Self.b])
+        basket.apply([g], suggestFor: Self.all)
         #expect(basket.keys.isEmpty)
     }
 
-    @Test func suggestMarksOnlyNewMembersOfAGrownGroup() {
+    @Test func newMembersOfAGrownGroupAreMarked() {
         var basket = PhotoBasket()
-        basket.suggest([Self.group(.similar, [Self.a, Self.b], keep: Self.a)])
+        basket.apply([Self.group(.similar, [Self.a, Self.b], keep: Self.a)], suggestFor: Self.all)
         basket.toggle(Self.b)
-        basket.suggest([Self.group(.similar, [Self.a, Self.b, Self.c], keep: Self.a)])
+        basket.apply([Self.group(.similar, [Self.a, Self.b, Self.c], keep: Self.a)], suggestFor: Self.all)
         #expect(basket.keys == [Self.c])
+    }
+
+    /// Similar {K,P,R} keep K → позже Q — точный дубль K: similar {P,R} keep P, duplicates {K,Q} keep K.
+    @Test func keepChangeUnmarksNewKeep() {
+        let k = PhotoKey.fixture("K"), p = PhotoKey.fixture("P"), r = PhotoKey.fixture("R"), q = PhotoKey.fixture("Q")
+        var basket = PhotoBasket()
+        basket.apply([Self.group(.similar, [k, p, r], keep: k)], suggestFor: Self.all)
+        #expect(basket.keys == [p, r])
+        basket.apply(
+            [Self.group(.duplicates, [k, q], keep: k), Self.group(.similar, [p, r], keep: p)], suggestFor: Self.all)
+        #expect(basket.keys == [r, q])
+    }
+
+    /// {K,X} keep K → позже H лучше K: {H,K} keep H, X выпал из всех групп.
+    @Test func autoMarkedMemberFallingOutOfGroupsIsUnmarked() {
+        let k = PhotoKey.fixture("K"), x = PhotoKey.fixture("X"), h = PhotoKey.fixture("H")
+        var basket = PhotoBasket()
+        basket.apply([Self.group(.similar, [k, x], keep: k)], suggestFor: Self.all)
+        #expect(basket.keys == [x])
+        basket.apply([Self.group(.similar, [h, k], keep: h)], suggestFor: Self.all)
+        #expect(basket.keys == [k])
+        // Устаревшее снимается и для видов, экран которых не открывали.
+        basket.apply([], suggestFor: [])
+        #expect(basket.keys.isEmpty)
+    }
+
+    @Test func userMarkedIsPreservedEvenWhenItBecomesKeep() {
+        let k = PhotoKey.fixture("K"), x = PhotoKey.fixture("X"), h = PhotoKey.fixture("H")
+        var basket = PhotoBasket()
+        basket.toggle(x)  // отмечено человеком, вне групп
+        basket.apply([Self.group(.similar, [k, h], keep: k)], suggestFor: Self.all)
+        #expect(basket.keys == [x, h])
+        basket.toggle(h)
+        basket.toggle(h)  // h — теперь отметка человека
+        basket.apply([Self.group(.similar, [h, k], keep: h)], suggestFor: Self.all)
+        #expect(basket.keys == [x, h, k])
+        basket.apply([], suggestFor: Self.all)
+        #expect(basket.keys == [x, h])
+    }
+
+    @Test func allMarkedDetection() {
+        var basket = PhotoBasket()
+        let g = Self.group(.duplicates, [Self.a, Self.b], keep: Self.a)
+        basket.apply([g], suggestFor: Self.all)
+        #expect(!basket.allMarked(g))
+        basket.toggle(Self.a)
+        #expect(basket.allMarked(g))
     }
 
     @Test func retainDropsKeysMissingFromCatalog() {

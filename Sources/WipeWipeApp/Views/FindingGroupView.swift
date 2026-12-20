@@ -12,7 +12,7 @@ struct FindingsView: View {
     @State private var byKey: [PhotoKey: PhotoItem] = [:]
     @State private var focused: PhotoKey?
     @State private var preview: PhotoItem?
-    @State private var showDeletion = false
+    @State private var deletion: PhotoDeletionRequest?
     @State private var keepCopy = true
     @FocusState private var gridFocused: Bool
 
@@ -26,10 +26,10 @@ struct FindingsView: View {
             .onChange(of: model.photos, initial: true) {
                 byKey = Dictionary(model.photos.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
             }
-            // Предложения (всё, кроме «оставить», в дублях и похожих) отмечаются, когда экран их показывает.
-            .onChange(of: groups, initial: true) { model.basket.suggest(groups) }
-            .sheet(isPresented: $showDeletion) {
-                PhotoDeletionSheet(model: model, chosen: model.basket.items, keepCopy: $keepCopy)
+            // Предложения вида (всё, кроме «оставить», в дублях и похожих) отмечаются, когда экран открыт.
+            .onAppear { model.basket.show(kind) }
+            .sheet(item: $deletion) { request in
+                PhotoDeletionSheet(model: model, chosen: request.items, keepCopy: $keepCopy)
             }
             .sheet(item: $preview) { item in
                 PhotoPreviewSheet(item: item, loader: model.thumbnails, source: model.currentPhotoBackend?.source)
@@ -49,6 +49,8 @@ struct FindingsView: View {
             ContentUnavailableView("Анализ недоступен", systemImage: "exclamationmark.triangle", description: Text(reason))
         } else if !groups.isEmpty {
             list(groups)
+        } else if let error = model.analysis.lastError {
+            ContentUnavailableView("Ошибка анализа", systemImage: "exclamationmark.triangle", description: Text(error))
         } else if model.photos.isEmpty && model.photosLoading {
             ProgressView("Читаю каталог фото…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -120,7 +122,7 @@ struct FindingsView: View {
                 .disabled(basket.keys.isEmpty || busy)
             Button("Удалить…") {
                 keepCopy = true
-                showDeletion = true
+                deletion = PhotoDeletionRequest(items: basket.items)
             }
             .disabled(basket.items.isEmpty || busy || model.photoOperationsUnavailableReason != nil)
             .help(model.photoOperationsUnavailableReason ?? "Удалить подборку с iPhone")
@@ -168,6 +170,11 @@ struct FindingGroupView: View {
         return HStack(spacing: 8) {
             Text("\(members.count) фото").fontWeight(.semibold)
             Text("· " + RussianCopy.canFree(group.suggestedDeleteBytes)).foregroundStyle(.secondary)
+            if group.keep != nil, basket.allMarked(group) {
+                Label("Отмечены все фото группы", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help("Удалится и лучший кадр «оставить»")
+            }
             Spacer()
             Button("Отметить все") { basket.add(keys.filter { $0 != group.keep }) }
                 .help(group.keep == nil ? "Отметить все фото группы" : "Отметить все, кроме «оставить»")

@@ -52,3 +52,24 @@ public func photoSourcesToKeep(for state: DeviceState, cached: Set<String>) -> S
     default: cached
     }
 }
+
+/// Что делать с анализом фото и подборкой при смене состояния.
+public enum AnalysisStateAction: Equatable, Sendable {
+    /// Ничего не трогать.
+    case keep
+    /// Остановить идущий анализ; находки, подборка и память об отметках остаются (тот же iPhone вернётся).
+    case cancel
+    /// Другой iPhone или iPhone отключён: всё с нуля.
+    case reset
+}
+
+/// `analyzedUDID` — iPhone, для которого загружен каталог и идёт/шёл анализ. Сбрасываем только при
+/// `.noDevice`/`.choose` и при готовности другого iPhone; временные состояния (блокировка, доверие,
+/// ошибки) лишь останавливают анализ.
+public func analysisStateAction(for state: DeviceState, analyzedUDID: String?) -> AnalysisStateAction {
+    switch state {
+    case .noDevice, .choose: .reset
+    case .ready(let info, _): analyzedUDID.map { $0 == info.udid ? .keep : .reset } ?? .keep
+    case .locked, .notTrusted, .pairingPending, .failed: .cancel
+    }
+}
