@@ -7,7 +7,7 @@ struct SettingsView: View {
     private var megabytes: Binding<Int> {
         Binding(
             get: { Int(model.settings.largeVideoBytes / 1_000_000) },
-            set: { model.settings.largeVideoBytes = Int64(max(1, $0)) * 1_000_000 })
+            set: { model.settings.largeVideoBytes = Int64(min(max(1, $0), 10_000_000)) * 1_000_000 })
     }
 
     var body: some View {

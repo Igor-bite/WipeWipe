@@ -67,7 +67,11 @@ final class AppModel {
         return nil
     }
 
+    @ObservationIgnored private var started = false
+
     func start() {
+        guard !started else { return }
+        started = true
         session.start()
         // Реакция на смену состояния: опрос идёт в DeviceSession, поэтому следим наблюдением.
         observeState()
@@ -128,6 +132,8 @@ final class AppModel {
                 let source = ImageCapturePhotoSource(
                     udid: udid, media: media, deletionMode: DeviceFindings.photoDeletionMode)
                 source.startBrowsing()
+                // Устройство могло исчезнуть, пока шёл запрос.
+                guard photoSourcesToKeep(for: session.state, cached: [udid]).contains(udid) else { return }
                 photoSources[udid] = source
             } catch {
                 // Остаёмся absent; повтор на следующем опросе.
@@ -136,15 +142,9 @@ final class AppModel {
         return .absent
     }
 
-    /// Убирает источники устройств, которых больше нет в опросе.
+    /// Убирает источники устройств, которых больше нет (только при noDevice/choose).
     private func pruneSources() {
-        let keep: Set<String>
-        switch session.state {
-        case .ready(let info, _): keep = [info.udid]
-        case .choose(let list): keep = Set(list.map(\.udid))
-        case .noDevice: keep = []
-        default: keep = session.selectedUDID.map { [$0] } ?? []
-        }
+        let keep = photoSourcesToKeep(for: session.state, cached: Set(photoSources.keys))
         for udid in photoSources.keys where !keep.contains(udid) { photoSources[udid] = nil }
     }
 }

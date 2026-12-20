@@ -42,3 +42,13 @@ public func combine(bridge: BridgeStatus, camera: CameraStatus) -> DeviceState {
         }
     }
 }
+
+/// Какие закэшированные источники фото оставить: сбрасываем только при `.noDevice` (все)
+/// и `.choose` (не из списка); при временных состояниях (locked, ошибки, pairing) держим всё.
+public func photoSourcesToKeep(for state: DeviceState, cached: Set<String>) -> Set<String> {
+    switch state {
+    case .noDevice: []
+    case .choose(let list): cached.intersection(list.map(\.udid))
+    default: cached
+    }
+}
