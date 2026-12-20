@@ -25,4 +25,17 @@ struct ArchiveLayoutTests {
         let dir = tmpDir(); try Data().write(to: dir.appending(path: "README"))
         #expect(ArchiveLayout.uniqued(dir.appending(path: "README")).lastPathComponent == "README (2)")
     }
+
+    @Test func appFileURLConfinedToArchive() {
+        let root = URL(filePath: "/A")
+        let u = ArchiveLayout.appFileURL(root: root, bundleID: "com.x", remotePath: "/Documents/../../etc/x")
+        #expect(u.path.hasPrefix("/A/Файлы/com.x/"))
+        #expect(!u.pathComponents.contains(".."))
+        #expect(ArchiveLayout.appFileURL(root: root, bundleID: "com.x", remotePath: "/Documents/a/./b").path == "/A/Файлы/com.x/a/b")
+        #expect(ArchiveLayout.appFileURL(root: root, bundleID: "com.x", remotePath: "/Documents/a//b").path == "/A/Файлы/com.x/a/b")
+        let bad = ArchiveLayout.appFileURL(root: root, bundleID: "../x/y", remotePath: "/Documents/f")
+        #expect(bad.path.hasPrefix("/A/Файлы/"))
+        #expect(!bad.pathComponents.contains(".."))
+        #expect(bad.deletingLastPathComponent().deletingLastPathComponent().path == "/A/Файлы")
+    }
 }

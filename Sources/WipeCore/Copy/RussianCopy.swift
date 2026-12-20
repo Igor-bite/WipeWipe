@@ -8,10 +8,25 @@ public enum RussianCopy {
         return many
     }
 
+    /// Десятичные (1000) единицы как в Finder/iOS: "3,2 ГБ", "1 ГБ", "0 Б"; между числом и единицей U+00A0.
     public static func bytes(_ b: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: b)
+        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+        let value = max(0, b)
+        if value < 1000 { return "\(value)\u{A0}Б" }
+        var unit = 0
+        var divisor: Int64 = 1
+        while unit < units.count - 1, value / divisor >= 1000 {
+            divisor *= 1000
+            unit += 1
+        }
+        var tenths = (value * 10 + divisor / 2) / divisor
+        if tenths >= 10_000, unit < units.count - 1 {
+            unit += 1
+            tenths = (value * 10 + divisor * 1000 / 2) / (divisor * 1000)
+        }
+        let whole = tenths / 10, frac = tenths % 10
+        let number = frac == 0 ? "\(whole)" : "\(whole),\(frac)"
+        return "\(number)\u{A0}\(units[unit])"
     }
 
     public static func deletePhotos(count: Int, bytes b: Int64) -> String {

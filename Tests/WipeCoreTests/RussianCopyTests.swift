@@ -41,4 +41,21 @@ struct RussianCopyTests {
         #expect(RussianCopy.keepCopy == "Сохранить копию на Mac")
         #expect(RussianCopy.recentlyDeletedHint == "iPhone → Фото → Альбомы → Недавно удалённые → Выбрать → Удалить все")
     }
+
+    @Test(arguments: [
+        (Int64(0), "0\u{A0}Б"), (999, "999\u{A0}Б"), (1_000, "1\u{A0}КБ"), (1_500, "1,5\u{A0}КБ"),
+        (3_200_000_000, "3,2\u{A0}ГБ"), (1_000_000_000, "1\u{A0}ГБ"), (999_000_000, "999\u{A0}МБ"),
+        (128_000_000_000, "128\u{A0}ГБ"), (2_500_000_000_000, "2,5\u{A0}ТБ"),
+    ])
+    func bytesExact(b: Int64, expected: String) {
+        #expect(RussianCopy.bytes(b) == expected)
+    }
+
+    @Test func fullStrings() {
+        let nb = "\u{A0}"
+        #expect(RussianCopy.deletePhotos(count: 3, bytes: 3_200_000_000) == "Удалить 3 фото (3,2\(nb)ГБ) с iPhone")
+        #expect(RussianCopy.deleteApps(count: 2, bytes: 1_500_000) == "Удалить 2 приложения, 1,5\(nb)МБ. Данные приложений пропадут")
+        #expect(RussianCopy.deleteFiles(count: 5, bytes: 1_500) == "Удалить 5 файлов (1,5\(nb)КБ)")
+        #expect(RussianCopy.pendingRecentlyDeleted(bytes: 40_000_000) == "Ждёт очистки „Недавно удалённых“: 40\(nb)МБ")
+    }
 }

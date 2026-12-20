@@ -9,7 +9,7 @@ public enum ArchiveLayout {
         return root.appending(path: "Фото").appending(path: year).appending(path: month).appending(path: name)
     }
 
-    /// `root/Файлы/<bundleID>/<remotePath без "/Documents">`
+    /// `root/Файлы/<bundleID>/<remotePath без "/Documents">`; путь с устройства не выходит за пределы каталога.
     public static func appFileURL(root: URL, bundleID: String, remotePath: String) -> URL {
         var relative = remotePath
         if relative == "/Documents" {
@@ -17,11 +17,15 @@ public enum ArchiveLayout {
         } else if relative.hasPrefix("/Documents/") {
             relative.removeFirst("/Documents".count)
         }
-        var url = root.appending(path: "Файлы").appending(path: bundleID)
-        for component in relative.split(separator: "/") {
-            url = url.appending(path: String(component))
+        var url = root.appending(path: "Файлы").appending(path: safeComponent(bundleID.replacingOccurrences(of: "/", with: "_")))
+        for component in relative.split(separator: "/", omittingEmptySubsequences: true) where component != "." {
+            url = url.appending(path: safeComponent(String(component)))
         }
         return url
+    }
+
+    private static func safeComponent(_ c: String) -> String {
+        (c.isEmpty || c == "." || c == "..") ? "_" : c
     }
 
     /// Свободное имя: "IMG (2).HEIC", "IMG (3).HEIC"…; без расширения — "name (2)".
