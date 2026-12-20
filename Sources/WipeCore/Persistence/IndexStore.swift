@@ -38,7 +38,9 @@ public final class IndexStore: Sendable {
         let json: Data? = try queue.read { db in
             try Data.fetchOne(db, sql: "SELECT json FROM photo_analysis WHERE key = ?", arguments: [key.description])
         }
-        return try json.map { try JSONDecoder().decode(PhotoAnalysis.self, from: $0) }
+        guard let json else { return nil }
+        let a = try JSONDecoder().decode(PhotoAnalysis.self, from: json)
+        return a.version == ImagePrimitives.analysisVersion ? a : nil
     }
 
     public func put(_ key: PhotoKey, _ a: PhotoAnalysis) throws {
@@ -52,8 +54,18 @@ public final class IndexStore: Sendable {
 
     /// Ключи без записи в индексе, в порядке входного массива.
     public func missing(_ keys: [PhotoKey]) throws -> [PhotoKey] {
+        // Устаревшие по версии записи считаются отсутствующими и будут проанализированы заново.
         let known: Set<String> = try queue.read { db in
-            Set(try String.fetchAll(db, sql: "SELECT key FROM photo_analysis"))
+            var result = Set<String>()
+            for row in try Row.fetchAll(db, sql: "SELECT key, json FROM photo_analysis") {
+                let json: Data = row["json"]
+                if (try? JSONDecoder().decode(PhotoAnalysis.self, from: json))?.version
+                    == ImagePrimitives.analysisVersion
+                {
+                    result.insert(row["key"])
+                }
+            }
+            return result
         }
         return keys.filter { !known.contains($0.description) }
     }

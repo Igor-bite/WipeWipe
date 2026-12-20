@@ -36,4 +36,18 @@ struct IndexStoreTests {
         try IndexStore(url: url).put(k, .fixture)
         #expect(try IndexStore(url: url).get(k) == .fixture)
     }
+
+    @Test func staleVersionIsMissingAndNotReturned() throws {
+        let s = try IndexStore.inMemory()
+        let k = PhotoKey.fixture("1")
+        try s.put(k, .fixture(version: ImagePrimitives.analysisVersion - 1))
+        #expect(try s.get(k) == nil)
+        #expect(try s.missing([k]) == [k])
+    }
+
+    @Test func legacyJSONWithoutVersionDecodesAsVersionZero() throws {
+        let json = #"{"dHash":1,"featurePrint":"AQID","blurVariance":2,"overallScore":0.5,"isUtility":false}"#
+        let a = try JSONDecoder().decode(PhotoAnalysis.self, from: Data(json.utf8))
+        #expect(a.version == 0)
+    }
 }

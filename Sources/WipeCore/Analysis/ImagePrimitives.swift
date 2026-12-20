@@ -4,12 +4,19 @@ import Foundation
 import Vision
 
 public enum ImagePrimitives {
-    public enum AnalysisError: Error { case badFeaturePrint, noResult, renderFailed }
+    public enum AnalysisError: Error { case badFeaturePrint, noResult, renderFailed, unsupportedRevision }
+
+    private static let featurePrintRevision = VNGenerateImageFeaturePrintRequestRevision2
+    private static let aestheticsRevision = VNCalculateImageAestheticsScoresRequestRevision1
+    private static let algorithmVersion = 1
+
+    /// Версия анализа: алгоритм + ревизии Vision. Записи индекса с другой версией считаются устаревшими.
+    public static let analysisVersion = algorithmVersion * 10_000 + featurePrintRevision * 100 + aestheticsRevision
 
     /// Рисует изображение в 8-битный grayscale буфер `width×height` (интерполяция .high).
     private static func grayPixels(_ image: CGImage, width: Int, height: Int) -> [UInt8]? {
         guard width > 0, height > 0 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: width * height)
+        var buffer = [UInt8](repeating: 255, count: width * height)  // белый фон для прозрачных пикселей
         let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
             guard
                 let ctx = CGContext(
@@ -40,11 +47,13 @@ public enum ImagePrimitives {
     public static func blurVariance(
         _ image: CGImage, maxPixel: Int = AnalysisConfig.default.analysisMaxPixel
     ) -> Double {
-        let longest = max(image.width, image.height)
-        let scale = longest > maxPixel ? Double(maxPixel) / Double(longest) : 1
-        let w = max(1, Int((Double(image.width) * scale).rounded()))
-        let h = max(1, Int((Double(image.height) * scale).rounded()))
-        guard w >= 3, h >= 3, let gray = grayPixels(image, width: w, height: h) else { return 0 }
+        guard image.width >= 3, image.height >= 3 else { return 0 }
+        let longest = max(image.width, image.height), shortest = min(image.width, image.height)
+        // Уменьшаем по большей стороне, но меньшая не должна опускаться ниже 3 пикселей.
+        let scale = longest > maxPixel ? max(Double(maxPixel) / Double(longest), 3 / Double(shortest)) : 1
+        let w = max(3, Int((Double(image.width) * scale).rounded()))
+        let h = max(3, Int((Double(image.height) * scale).rounded()))
+        guard let gray = grayPixels(image, width: w, height: h) else { return 0 }
 
         let count = w * h
         var floats = [Float](repeating: 0, count: count)
@@ -81,6 +90,10 @@ public enum ImagePrimitives {
 
     public static func featurePrint(_ image: CGImage) throws -> Data {
         let request = VNGenerateImageFeaturePrintRequest()
+        guard VNGenerateImageFeaturePrintRequest.supportedRevisions.contains(featurePrintRevision) else {
+            throw AnalysisError.unsupportedRevision
+        }
+        request.revision = featurePrintRevision
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         guard let obs = request.results?.first else { throw AnalysisError.noResult }
         return try NSKeyedArchiver.archivedData(withRootObject: obs, requiringSecureCoding: true)
@@ -100,16 +113,20 @@ public enum ImagePrimitives {
 
     public static func aesthetics(_ image: CGImage) async throws -> (overall: Float, isUtility: Bool) {
         let request = VNCalculateImageAestheticsScoresRequest()
+        guard VNCalculateImageAestheticsScoresRequest.supportedRevisions.contains(aestheticsRevision) else {
+            throw AnalysisError.unsupportedRevision
+        }
+        request.revision = aestheticsRevision
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         guard let obs = request.results?.first else { throw AnalysisError.noResult }
         return (obs.overallScore, obs.isUtility)
     }
 
     public static func analyze(_ image: CGImage) async throws -> PhotoAnalysis {
-        let print = try featurePrint(image)
+        let fingerprint = try featurePrint(image)
         let aes = try await aesthetics(image)
         return PhotoAnalysis(
-            dHash: dHash(image), featurePrint: print, blurVariance: blurVariance(image),
-            overallScore: aes.overall, isUtility: aes.isUtility)
+            dHash: dHash(image), featurePrint: fingerprint, blurVariance: blurVariance(image),
+            overallScore: aes.overall, isUtility: aes.isUtility, version: analysisVersion)
     }
 }

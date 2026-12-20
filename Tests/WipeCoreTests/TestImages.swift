@@ -18,12 +18,41 @@ enum TestImages {
         return ctx.makeImage()!
     }
 
+    /// Grayscale-изображение из байтов (первая строка — верх).
+    static func gray(width: Int, height: Int, _ bytes: [UInt8]) -> CGImage {
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    /// Левые `transparentColumns` колонок прозрачны, остальные — непрозрачный чёрный.
+    static func halfTransparent(width: Int, height: Int, transparentColumns: Int) -> CGImage {
+        let ctx = context(width, height)
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        ctx.fill(CGRect(x: transparentColumns, y: 0, width: width - transparentColumns, height: height))
+        return ctx.makeImage()!
+    }
+
+    /// Вертикальные полосы шириной 1 пиксель.
+    static func stripes(width: Int, height: Int) -> CGImage {
+        let ctx = context(width, height)
+        for x in 0..<width {
+            ctx.setFillColor(CGColor(gray: x % 2 == 0 ? 0 : 1, alpha: 1))
+            ctx.fill(CGRect(x: x, y: 0, width: 1, height: height))
+        }
+        return ctx.makeImage()!
+    }
+
     /// Горизонтальный градиент чёрный → белый.
-    static func gradient(size: Int = 256) -> CGImage {
+    static func gradient(size: Int = 256, reversed: Bool = false) -> CGImage {
         let ctx = context(size, size)
+        let colors = [CGColor(gray: 0, alpha: 1), CGColor(gray: 1, alpha: 1)]
         let g = CGGradient(
             colorsSpace: CGColorSpaceCreateDeviceGray(),
-            colors: [CGColor(gray: 0, alpha: 1), CGColor(gray: 1, alpha: 1)] as CFArray, locations: [0, 1])!
+            colors: (reversed ? colors.reversed() : colors) as CFArray, locations: [0, 1])!
         ctx.drawLinearGradient(
             g, start: .zero, end: CGPoint(x: size, y: 0), options: [])
         return ctx.makeImage()!

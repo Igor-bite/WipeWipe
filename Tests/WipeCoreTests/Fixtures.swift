@@ -63,11 +63,12 @@ extension PhotoAnalysis {
     /// Единственный фикстурный конструктор `PhotoAnalysis`; все параметры со значениями по умолчанию.
     static func fixture(
         dHash: UInt64 = 0xF0F0_F0F0_0F0F_0F0F, featurePrint: Data = Data([1, 2, 3, 4]),
-        blurVariance: Double = 250, overallScore: Float = 0.2, isUtility: Bool = false
+        blurVariance: Double = 250, overallScore: Float = 0.2, isUtility: Bool = false,
+        version: Int = ImagePrimitives.analysisVersion
     ) -> PhotoAnalysis {
         PhotoAnalysis(
             dHash: dHash, featurePrint: featurePrint, blurVariance: blurVariance,
-            overallScore: overallScore, isUtility: isUtility)
+            overallScore: overallScore, isUtility: isUtility, version: version)
     }
 
     static let fixture = PhotoAnalysis.fixture()
