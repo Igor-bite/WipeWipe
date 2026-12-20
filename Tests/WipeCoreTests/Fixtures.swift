@@ -73,3 +73,45 @@ extension PhotoAnalysis {
 
     static let fixture = PhotoAnalysis.fixture()
 }
+
+/// Готовые наборы фото + анализа для тестов находок.
+enum Scenario {
+    static let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// Реальный featureprint (одинаковый для «похожих» кадров); считается один раз.
+    static let sharedPrint: Data = {
+        // swiftlint:disable:next force_try
+        try! ImagePrimitives.featurePrint(TestImages.scene(seed: 1))
+    }()
+
+    static func pair(
+        _ items: [PhotoItem], analyses: [PhotoAnalysis]
+    ) -> ([PhotoItem], [PhotoKey: PhotoAnalysis]) {
+        var map: [PhotoKey: PhotoAnalysis] = [:]
+        for (item, a) in zip(items, analyses) { map[item.key] = a }
+        return (items, map)
+    }
+
+    /// Два кадра с разницей 10 с, одинаковый featureprint, разные dHash и размеры; `scores` — по имени.
+    static func similarPair(scores: [String: Float]) -> ([PhotoItem], [PhotoKey: PhotoAnalysis]) {
+        let a = PhotoItem.fixture(name: "a", size: 1_000, created: t0)
+        let b = PhotoItem.fixture(name: "b", size: 2_000, created: t0 + 10)
+        return pair(
+            [a, b],
+            analyses: [
+                .fixture(dHash: 1, featurePrint: sharedPrint, overallScore: scores["a"] ?? 0),
+                .fixture(dHash: 2, featurePrint: sharedPrint, overallScore: scores["b"] ?? 0),
+            ])
+    }
+
+    /// Два файла одинакового размера и dHash (и одинаковый featureprint, чтобы они были бы и «похожими»).
+    static func exactDuplicates() -> ([PhotoItem], [PhotoKey: PhotoAnalysis]) {
+        let a = PhotoItem.fixture(name: "a", size: 1_000, created: t0)
+        let b = PhotoItem.fixture(name: "b", size: 1_000, created: t0 + 5)
+        return pair(
+            [a, b],
+            analyses: [
+                .fixture(dHash: 7, featurePrint: sharedPrint), .fixture(dHash: 7, featurePrint: sharedPrint),
+            ])
+    }
+}

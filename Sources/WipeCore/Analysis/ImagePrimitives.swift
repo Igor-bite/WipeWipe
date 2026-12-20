@@ -105,10 +105,19 @@ public enum ImagePrimitives {
         return obs
     }
 
-    public static func distance(_ a: Data, _ b: Data) throws -> Float {
+    /// Распаковывает featureprint один раз, чтобы потом сравнивать без повторного разархивирования.
+    public static func decodeFeaturePrint(_ data: Data) throws -> VNFeaturePrintObservation {
+        try decodePrint(data)
+    }
+
+    public static func distance(_ a: VNFeaturePrintObservation, _ b: VNFeaturePrintObservation) throws -> Float {
         var d: Float = 0
-        try decodePrint(a).computeDistance(&d, to: decodePrint(b))
+        try a.computeDistance(&d, to: b)
         return d
+    }
+
+    public static func distance(_ a: Data, _ b: Data) throws -> Float {
+        try distance(decodePrint(a), decodePrint(b))
     }
 
     public static func aesthetics(_ image: CGImage) async throws -> (overall: Float, isUtility: Bool) {
