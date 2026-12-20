@@ -73,6 +73,9 @@ final class AppModel {
     /// Название идущей операции над приложениями; nil — свободно.
     var appOperation: String?
     var appOperationResult: AppOperationResult?
+    /// Деревья Documents приложений с включённым доступом к файлам (по bundleID), читаются при раскрытии.
+    var appFileTrees: [String: AppFileTreeState] = [:]
+    @ObservationIgnored var appFilesLoading: Set<String> = []
     @ObservationIgnored var appTask: Task<Void, Never>?
     @ObservationIgnored private(set) lazy var appIcons = AppIconLoader(bridge: bridge)
 
@@ -180,6 +183,7 @@ final class AppModel {
         }
         if appsUDID != nil, appsUDID != deviceInfo?.udid {
             apps = []; appsUDID = nil; appsError = nil; appBytes = nil
+            appFileTrees = [:]
             appIcons.reset()
         }
         if photosUDID != nil, photosUDID != deviceInfo?.udid {

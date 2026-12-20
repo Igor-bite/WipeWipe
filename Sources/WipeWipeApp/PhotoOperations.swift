@@ -54,7 +54,7 @@ extension AppModel {
         title: String, reloadAfter: Bool,
         _ body: @escaping (PhotoOperations, [PhotoItem]) async throws -> String
     ) {
-        guard photoOperation == nil else { return }
+        guard photoOperation == nil, appOperation == nil else { return }
         guard let journal, let backend = currentPhotoBackend else {
             photoOperationResult = PhotoOperationResult(
                 title: title, message: photoOperationsUnavailableReason ?? "iPhone не готов")

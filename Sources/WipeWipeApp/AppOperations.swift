@@ -41,7 +41,7 @@ extension AppModel {
 
     /// Удаляет снимок выбранных приложений по одному (с записью в журнал), затем перечитывает список.
     func uninstallApps(_ chosen: [AppInfo]) {
-        guard appOperation == nil else { return }
+        guard appOperation == nil, photoOperation == nil else { return }
         guard let journal, let udid = deviceInfo?.udid else {
             appOperationResult = AppOperationResult(
                 title: "Удаление", message: appOperationsUnavailableReason ?? "iPhone не готов")

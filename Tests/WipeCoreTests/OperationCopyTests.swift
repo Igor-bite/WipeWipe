@@ -20,6 +20,12 @@ struct OperationCopyTests {
             == "Удалено 1, не прошли сверку 0 — оставлены на iPhone; только выгружено 1; не удалось обработать 2 файла")
     }
 
+    @Test func deleteFilesSummary() {
+        let r = PipelineReport(deleted: ["a", "b"], failedVerification: ["c"], failed: ["d"])
+        #expect(RussianCopy.deleteFilesSummary(r)
+            == "Удалено 2 файла, не прошли сверку 1 — оставлены на iPhone; не удалось обработать 1 файл")
+    }
+
     @Test func exportSummary() {
         #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a"])) == "Выгружено 1 файл на Mac")
         #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a", "b", "c", "d", "e"], failedVerification: ["f"], failed: ["g", "h"]))

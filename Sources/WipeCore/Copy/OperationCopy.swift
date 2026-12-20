@@ -13,6 +13,14 @@ extension RussianCopy {
         return parts.joined(separator: "; ")
     }
 
+    /// «Удалено N файлов, не прошли сверку M — оставлены на iPhone» (+ выгруженные без удаления и сбои).
+    public static func deleteFilesSummary(_ r: PipelineReport) -> String {
+        var parts = ["Удалено \(files(r.deleted.count)), не прошли сверку \(r.failedVerification.count) — оставлены на iPhone"]
+        if !r.exportedOnly.isEmpty { parts.append("только выгружено \(r.exportedOnly.count)") }
+        if !r.failed.isEmpty { parts.append("не удалось обработать \(files(r.failed.count))") }
+        return parts.joined(separator: "; ")
+    }
+
     /// «Выгружено N файлов на Mac» (+ не прошедшие сверку и сбои, если есть).
     public static func exportSummary(_ r: PipelineReport) -> String {
         var parts = ["Выгружено \(files(r.exportedOnly.count)) на Mac"]

@@ -114,11 +114,7 @@ public final class PhotoDeleteAdapter: Sendable {
         return Set(try await source.delete(photos).map(\.description))
     }
 
-    static func freeSpace(at url: URL) throws -> Int64 {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values.volumeAvailableCapacityForImportantUsage ?? 0
-    }
+    static func freeSpace(at url: URL) throws -> Int64 { try archiveFreeSpace(at: url) }
 
     /// После конвейера: спутники каждого элемента, у которого в журнале (записи с id > `afterID`) есть копия,
     /// ставятся рядом с ней; сбой — заметка в той же записи (исход не меняется). Остальные (копии нет —
