@@ -1,0 +1,332 @@
+import Foundation
+
+public struct DeletableItem: Sendable, Hashable {
+    public let kind: ItemKind
+    public let identifier: String
+    public let name: String
+    public let bytes: Int64
+    /// Элементы с одинаковым непустым `groupID` удаляются только вместе (Live Photo, RAW+JPEG…).
+    public let groupID: String?
+    /// Желаемый путь копии, уже из `ArchiveLayout`.
+    public let archiveURL: URL
+
+    public init(kind: ItemKind, identifier: String, name: String, bytes: Int64, groupID: String?, archiveURL: URL) {
+        self.kind = kind
+        self.identifier = identifier
+        self.name = name
+        self.bytes = bytes
+        self.groupID = groupID
+        self.archiveURL = archiveURL
+    }
+}
+
+public struct DeleteOperations: Sendable {
+    /// Скачать элемент в указанный файл.
+    public var download: @Sendable (DeletableItem, URL) async throws -> Void
+    /// SHA-256 повторного чтения с телефона.
+    public var remoteSHA256: @Sendable (DeletableItem) async throws -> String
+    /// Удалить элементы; вернуть identifier действительно удалённых.
+    public var delete: @Sendable ([DeletableItem]) async throws -> Set<String>
+    /// Свободное место на томе (`volumeAvailableCapacityForImportantUsage`).
+    public var freeSpace: @Sendable (URL) throws -> Int64
+
+    public init(
+        download: @escaping @Sendable (DeletableItem, URL) async throws -> Void,
+        remoteSHA256: @escaping @Sendable (DeletableItem) async throws -> String,
+        delete: @escaping @Sendable ([DeletableItem]) async throws -> Set<String>,
+        freeSpace: @escaping @Sendable (URL) throws -> Int64
+    ) {
+        self.download = download
+        self.remoteSHA256 = remoteSHA256
+        self.delete = delete
+        self.freeSpace = freeSpace
+    }
+}
+
+public enum PipelineError: Error, Equatable {
+    case insufficientSpace(needed: Int64, available: Int64)
+}
+
+public struct PipelineReport: Sendable, Equatable {
+    public var deleted: [String]
+    public var exportedOnly: [String]
+    public var failedVerification: [String]
+    public var failed: [String]
+
+    public init(deleted: [String] = [], exportedOnly: [String] = [], failedVerification: [String] = [], failed: [String] = []) {
+        self.deleted = deleted
+        self.exportedOnly = exportedOnly
+        self.failedVerification = failedVerification
+        self.failed = failed
+    }
+}
+
+/// Копия → сверка (размер + SHA-256 повторного чтения) → журнал → удаление.
+/// С копией удаляется только прошедшее сверку; группа удаляется целиком или не удаляется вовсе.
+public struct SafeDeletePipeline: Sendable {
+    static let tempDirectoryName = ".wipewipe-tmp"
+    static let noteInterrupted = "прервано"
+    static let noteCancelled = "отменено"
+    static let noteGroupNotVerified = "группа не прошла сверку"
+
+    private let journal: JournalStore
+    private let ops: DeleteOperations
+    private let deletionOutcome: Outcome
+
+    /// `deletionOutcome`: `.freed` или `.pendingRecentlyDeleted`.
+    public init(journal: JournalStore, ops: DeleteOperations, deletionOutcome: Outcome) {
+        self.journal = journal
+        self.ops = ops
+        self.deletionOutcome = deletionOutcome
+    }
+
+    /// Копирует и сверяет элементы, ничего не удаляя. Каждый результат пишется в журнал.
+    public func export(_ items: [DeletableItem], archiveRoot: URL) async throws -> PipelineReport {
+        try checkFreeSpace(for: items, archiveRoot: archiveRoot)
+        let temp = try TempArea(archiveRoot: archiveRoot)
+        defer { temp.remove() }
+
+        var outcomes: [String: Outcome] = [:]
+        for item in items {
+            try Task.checkCancellation()
+            switch try await copyAndVerify(item, into: temp.url) {
+            case .verified(let copy):
+                try log(item, copy: copy, outcome: .exportedOnly, note: nil)
+                outcomes[item.identifier] = .exportedOnly
+            case .rejected(let outcome, let note):
+                try log(item, copy: nil, outcome: outcome, note: note)
+                outcomes[item.identifier] = outcome
+            }
+        }
+        return report(items, outcomes)
+    }
+
+    public func delete(_ items: [DeletableItem], keepCopy: Bool, archiveRoot: URL) async throws -> PipelineReport {
+        var outcomes: [String: Outcome] = [:]
+        var copies: [String: ArchivedCopy] = [:]
+        let deletable: [DeletableItem]
+
+        if keepCopy {
+            try checkFreeSpace(for: items, archiveRoot: archiveRoot)
+            let temp = try TempArea(archiveRoot: archiveRoot)
+            defer { temp.remove() }
+            do {
+                for item in items {
+                    try Task.checkCancellation()
+                    switch try await copyAndVerify(item, into: temp.url) {
+                    case .verified(let copy):
+                        copies[item.identifier] = copy
+                    case .rejected(let outcome, let note):
+                        try log(item, copy: nil, outcome: outcome, note: note)
+                        outcomes[item.identifier] = outcome
+                    }
+                }
+            } catch {
+                // Уже сделанные копии остаются в архиве — отмечаем их в журнале как выгруженные.
+                let note = error is CancellationError ? Self.noteCancelled : Self.noteInterrupted
+                for item in items { if let copy = copies[item.identifier] {
+                    _ = try? log(item, copy: copy, outcome: .exportedOnly, note: note)
+                } }
+                throw error
+            }
+
+            // Атомарность групп: хоть один участник не прошёл — группа не удаляется.
+            let brokenGroups = Set(items.filter { copies[$0.identifier] == nil }.compactMap(\.groupID))
+            for item in items {
+                guard let group = item.groupID, brokenGroups.contains(group),
+                      let copy = copies.removeValue(forKey: item.identifier) else { continue }
+                try log(item, copy: copy, outcome: .exportedOnly, note: Self.noteGroupNotVerified)
+                outcomes[item.identifier] = .exportedOnly
+            }
+            deletable = items.filter { copies[$0.identifier] != nil }
+        } else {
+            deletable = items
+        }
+
+        try await deleteUnits(Self.units(deletable), copies: copies, keepCopy: keepCopy, outcomes: &outcomes)
+        return report(items, outcomes)
+    }
+
+    // MARK: - Deletion
+
+    /// Группы в порядке первого появления; элементы без `groupID` — по одному.
+    static func units(_ items: [DeletableItem]) -> [[DeletableItem]] {
+        var units: [[DeletableItem]] = []
+        var groupIndex: [String: Int] = [:]
+        for item in items {
+            if let group = item.groupID {
+                if let i = groupIndex[group] {
+                    units[i].append(item)
+                } else {
+                    groupIndex[group] = units.count
+                    units.append([item])
+                }
+            } else {
+                units.append([item])
+            }
+        }
+        return units
+    }
+
+    /// Одна единица — один вызов `ops.delete`; журнал `.deleting` пишется до вызова.
+    private func deleteUnits(
+        _ units: [[DeletableItem]], copies: [String: ArchivedCopy], keepCopy: Bool, outcomes: inout [String: Outcome]
+    ) async throws {
+        var next = 0
+        var inFlight: [(item: DeletableItem, row: Int64)] = []
+        do {
+            while next < units.count {
+                try Task.checkCancellation()
+                let unit = units[next]
+                next += 1
+                for item in unit {   // по одному, чтобы при сбое журнала уже вставленные строки закрылись в catch
+                    inFlight.append((item, try log(item, copy: copies[item.identifier], outcome: .deleting, note: nil)))
+                }
+                let deleted = try await ops.delete(unit)
+                let finished = inFlight
+                inFlight = []
+                for (item, row) in finished {
+                    let outcome = deleted.contains(item.identifier) ? deletionOutcome : .failed
+                    try journal.update(id: row, outcome: outcome, note: nil)
+                    outcomes[item.identifier] = outcome
+                }
+            }
+        } catch {
+            let cancelled = error is CancellationError
+            for (item, row) in inFlight {
+                try? journal.update(id: row, outcome: .failed, note: cancelled ? Self.noteCancelled : "\(error)")
+                outcomes[item.identifier] = .failed
+            }
+            for item in units[next...].joined() {
+                if cancelled {
+                    // Отмена: необработанное не трогали; если копия уже есть — это выгрузка.
+                    if keepCopy, let copy = copies[item.identifier] {
+                        _ = try? log(item, copy: copy, outcome: .exportedOnly, note: Self.noteCancelled)
+                    }
+                } else {
+                    _ = try? log(item, copy: copies[item.identifier], outcome: .failed, note: Self.noteInterrupted)
+                }
+            }
+            throw error
+        }
+    }
+
+    // MARK: - Copy and verification
+
+    struct ArchivedCopy: Sendable {
+        let path: String
+        let sha256: String
+    }
+
+    enum CopyResult {
+        case verified(ArchivedCopy)
+        case rejected(Outcome, note: String)
+    }
+
+    /// Скачать во временный файл → размер == `bytes` → SHA-256 копии == SHA-256 повторного чтения →
+    /// в архив (без перезаписи; уже лежащая копия с тем же SHA-256 переиспользуется).
+    /// Сверка до перемещения: неподтверждённая копия в архив не попадает.
+    private func copyAndVerify(_ item: DeletableItem, into tempDir: URL) async throws -> CopyResult {
+        let fm = FileManager.default
+        let ext = item.archiveURL.pathExtension
+        let tmp = tempDir.appending(path: ext.isEmpty ? UUID().uuidString : "\(UUID().uuidString).\(ext)")
+        defer { try? fm.removeItem(at: tmp) }
+
+        do {
+            try await ops.download(item, tmp)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return .rejected(.failed, note: "копирование: \(error)")
+        }
+
+        let size: Int64
+        let localSHA: String
+        do {
+            size = (try fm.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? -1
+            localSHA = try Hashing.sha256(fileAt: tmp)
+        } catch {
+            return .rejected(.failed, note: "чтение копии: \(error)")
+        }
+        guard size == item.bytes else {
+            return .rejected(.failedVerification, note: "размер копии \(size) ≠ \(item.bytes)")
+        }
+
+        let remoteSHA: String
+        do {
+            remoteSHA = try await ops.remoteSHA256(item)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return .rejected(.failedVerification, note: "повторное чтение: \(error)")
+        }
+        guard remoteSHA.lowercased() == localSHA.lowercased() else {
+            return .rejected(.failedVerification, note: "SHA-256 не совпал")
+        }
+
+        do {
+            if let existing = try journal.archivedPath(sha256: localSHA), fm.fileExists(atPath: existing) {
+                return .verified(ArchivedCopy(path: existing, sha256: localSHA))
+            }
+            try fm.createDirectory(at: item.archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let destination = ArchiveLayout.uniqued(item.archiveURL, fileManager: fm)
+            try fm.moveItem(at: tmp, to: destination)   // не перезаписывает: при занятом пути бросает
+            try journal.recordArchived(sha256: localSHA, path: destination.path)
+            return .verified(ArchivedCopy(path: destination.path, sha256: localSHA))
+        } catch {
+            return .rejected(.failed, note: "сохранение копии: \(error)")
+        }
+    }
+
+    // MARK: - Helpers
+
+    /// Нужно ⌈сумма × 1.05⌉; проверяется до любого скачивания.
+    private func checkFreeSpace(for items: [DeletableItem], archiveRoot: URL) throws {
+        let total = items.reduce(Int64(0)) { $0 + max(0, $1.bytes) }
+        let needed = total + (total + 19) / 20
+        let available = try ops.freeSpace(archiveRoot)
+        if available < needed { throw PipelineError.insufficientSpace(needed: needed, available: available) }
+    }
+
+    @discardableResult
+    private func log(_ item: DeletableItem, copy: ArchivedCopy?, outcome: Outcome, note: String?) throws -> Int64 {
+        let saved = try journal.insert(JournalEntry(
+            kind: item.kind, identifier: item.identifier, name: item.name, bytes: item.bytes, date: Date(),
+            copyPath: copy?.path, sha256: copy?.sha256, outcome: outcome, note: note))
+        return saved.id ?? -1
+    }
+
+    private func report(_ items: [DeletableItem], _ outcomes: [String: Outcome]) -> PipelineReport {
+        var r = PipelineReport()
+        var seen = Set<String>()
+        for item in items where seen.insert(item.identifier).inserted {
+            switch outcomes[item.identifier] {
+            case .freed?, .pendingRecentlyDeleted?: r.deleted.append(item.identifier)
+            case .exportedOnly?: r.exportedOnly.append(item.identifier)
+            case .failedVerification?: r.failedVerification.append(item.identifier)
+            case .failed?: r.failed.append(item.identifier)
+            case .deleting?, nil: break
+            }
+        }
+        return r
+    }
+
+    /// `<archiveRoot>/.wipewipe-tmp/<UUID>/` — тот же том, что и архив (атомарное перемещение).
+    private struct TempArea {
+        let url: URL
+
+        init(archiveRoot: URL) throws {
+            url = archiveRoot.appending(path: SafeDeletePipeline.tempDirectoryName).appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+
+        func remove() {
+            let fm = FileManager.default
+            try? fm.removeItem(at: url)
+            let parent = url.deletingLastPathComponent()
+            if (try? fm.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
+                try? fm.removeItem(at: parent)
+            }
+        }
+    }
+}

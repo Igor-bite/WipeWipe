@@ -111,3 +111,137 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
         }
     }
 }
+
+/// Фейковый телефон для `SafeDeletePipeline`: id → содержимое.
+final class FakePhone: @unchecked Sendable {
+    private let lock = NSLock()
+    private var contents: [String: Data]
+    private let remoteOverride: [String: Data]
+    private let downloadFails: Set<String>
+    private let deleteReturnsThenThrows: Set<String>
+    private let cancelAfterDownload: Set<String>
+    private let cancelDuringDelete: Set<String>
+    private var throwOnNextDelete = false
+    private var _downloads = 0
+    private var _deleteCalls: [[String]] = []
+
+    init(
+        contents: [String: Data], remoteOverride: [String: Data], downloadFails: Set<String>,
+        deleteReturnsThenThrows: Set<String>, cancelAfterDownload: Set<String>, cancelDuringDelete: Set<String>
+    ) {
+        self.contents = contents
+        self.remoteOverride = remoteOverride
+        self.downloadFails = downloadFails
+        self.deleteReturnsThenThrows = deleteReturnsThenThrows
+        self.cancelAfterDownload = cancelAfterDownload
+        self.cancelDuringDelete = cancelDuringDelete
+    }
+
+    /// Что ещё лежит на телефоне (отсортировано).
+    var remaining: [String] { lock.withLock { contents.keys.sorted() } }
+    var downloads: Int { lock.withLock { _downloads } }
+    /// Идентификаторы каждого вызова `delete` в порядке вызовов.
+    var deleteCalls: [[String]] { lock.withLock { _deleteCalls } }
+
+    func download(_ item: DeletableItem, to url: URL) async throws {
+        let data: Data? = lock.withLock {
+            _downloads += 1
+            return downloadFails.contains(item.identifier) ? nil : contents[item.identifier]
+        }
+        guard let data else { throw DeviceError.disconnected }
+        try data.write(to: url)
+        if cancelAfterDownload.contains(item.identifier) { withUnsafeCurrentTask { $0?.cancel() } }
+    }
+
+    func remoteSHA256(_ item: DeletableItem) async throws -> String {
+        let data: Data? = lock.withLock { remoteOverride[item.identifier] ?? contents[item.identifier] }
+        guard let data else { throw DeviceError.service("not found") }
+        let s = Hashing.Streaming()
+        s.update(data)
+        return s.finalize()
+    }
+
+    func delete(_ items: [DeletableItem]) async throws -> Set<String> {
+        let ids = items.map(\.identifier)
+        if ids.contains(where: cancelDuringDelete.contains) {
+            withUnsafeCurrentTask { $0?.cancel() }
+            throw CancellationError()
+        }
+        return try lock.withLock {
+            _deleteCalls.append(ids)
+            if throwOnNextDelete { throw DeviceError.disconnected }
+            var deleted = Set<String>()
+            for id in ids where contents.removeValue(forKey: id) != nil { deleted.insert(id) }
+            if ids.contains(where: deleteReturnsThenThrows.contains) { throwOnNextDelete = true }
+            return deleted
+        }
+    }
+}
+
+/// Окружение тестов `SafeDeletePipeline`: фейковый телефон, журнал в памяти, временный архив.
+struct PipelineEnv {
+    static let created = Date(timeIntervalSince1970: 1_700_000_000)
+
+    let root: URL
+    let journal: JournalStore
+    let phone: FakePhone
+    let items: [DeletableItem]
+    let pipeline: SafeDeletePipeline
+
+    /// `items`: id → содержимое; `bytes` элемента = длина содержимого (если не задан `bytesOverride`).
+    init(
+        items contents: [String: String],
+        groups: [String: String] = [:],
+        remoteOverride: [String: String] = [:],
+        downloadFails: Set<String> = [],
+        deleteReturnsThenThrows: Set<String> = [],
+        cancelAfterDownload: Set<String> = [],
+        cancelDuringDelete: Set<String> = [],
+        bytesOverride: [String: Int64] = [:],
+        freeSpace: Int64 = .max,
+        deletionOutcome: Outcome = .freed
+    ) {
+        let root = tmpDir()
+        self.root = root
+        journal = try! JournalStore.inMemory()
+        let phone = FakePhone(
+            contents: contents.mapValues { Data($0.utf8) },
+            remoteOverride: remoteOverride.mapValues { Data($0.utf8) },
+            downloadFails: downloadFails, deleteReturnsThenThrows: deleteReturnsThenThrows,
+            cancelAfterDownload: cancelAfterDownload, cancelDuringDelete: cancelDuringDelete)
+        self.phone = phone
+        items = contents.keys.sorted().map { id in
+            let name = "\(id).HEIC"
+            return DeletableItem(
+                kind: .photo, identifier: id, name: name,
+                bytes: bytesOverride[id] ?? Int64(contents[id]!.utf8.count), groupID: groups[id],
+                archiveURL: ArchiveLayout.photoURL(root: root, name: name, created: Self.created))
+        }
+        let ops = DeleteOperations(
+            download: { try await phone.download($0, to: $1) },
+            remoteSHA256: { try await phone.remoteSHA256($0) },
+            delete: { try await phone.delete($0) },
+            freeSpace: { _ in freeSpace })
+        pipeline = SafeDeletePipeline(journal: journal, ops: ops, deletionOutcome: deletionOutcome)
+    }
+
+    /// Обычные (не скрытые) файлы в архиве; служебный `.wipewipe-tmp` не считается.
+    func filesInArchive() -> [URL] {
+        guard let e = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+        else { return [] }
+        return e.compactMap { $0 as? URL }.filter {
+            (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+    }
+
+    /// Содержимое служебного временного каталога (пусто, если его нет).
+    func tempLeftovers() -> [String] {
+        let tmp = root.appending(path: ".wipewipe-tmp")
+        return (try? FileManager.default.subpathsOfDirectory(atPath: tmp.path)) ?? []
+    }
+
+    func outcomes() throws -> [String: Outcome] {
+        Dictionary(uniqueKeysWithValues: try journal.all().map { ($0.identifier, $0.outcome) })
+    }
+}
