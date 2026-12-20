@@ -1,0 +1,219 @@
+import Foundation
+import Testing
+@testable import WipeCore
+
+/// Фото на фейковом телефоне: каталог ImageCapture (`FakePhotoSource`) + DCIM для сверки (`FakeRemoteFS`).
+private struct PhotoEnv {
+    let root = tmpDir()
+    let journal = try! JournalStore.inMemory()
+    let source: FakePhotoSource
+    let media: FakeRemoteFS
+    let catalog: [PhotoItem]
+    let ops: PhotoOperations
+
+    /// `dcim`: содержимое в DCIM по пути (по умолчанию — то же, что у фото, по его `dcimPath`).
+    init(
+        _ photos: [(PhotoItem, String)], attachments: [PhotoKey: [String: String]] = [:],
+        dcimOverride: [String: String] = [:], deletionMode: DeletionMode = .recentlyDeleted
+    ) {
+        source = FakePhotoSource(items: photos, attachments: attachments, deletionMode: deletionMode)
+        var dcim: [String: Data] = [:]
+        for (item, text) in photos { if let p = item.dcimPath { dcim[p] = Data(text.utf8) } }
+        for (p, text) in dcimOverride { dcim[p] = Data(text.utf8) }
+        media = FakeRemoteFS(files: dcim)
+        catalog = photos.map(\.0)
+        ops = PhotoOperations(source: source, media: media, journal: journal)
+    }
+
+    func archived(_ item: PhotoItem) -> URL { ArchiveLayout.photoURL(root: root, name: item.key.name, created: item.key.created) }
+
+    func text(_ url: URL) -> String? {
+        (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Обычные файлы архива (без служебных скрытых), относительные пути, отсортировано.
+    func archiveFiles() -> [String] {
+        guard let e = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+        else { return [] }
+        return e.compactMap { $0 as? URL }
+            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            .map { String($0.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1)) }
+            .sorted()
+    }
+
+    var hiddenLeftovers: Bool {
+        FileManager.default.fileExists(atPath: root.appending(path: ".wipewipe-tmp").path)
+    }
+}
+
+private func photo(_ name: String, _ text: String, group: String? = nil, dcim: Bool = true) -> (PhotoItem, String) {
+    (PhotoItem.fixture(name: name, size: Int64(text.utf8.count), dcimPath: dcim ? "/DCIM/100APPLE/\(name)" : nil, group: group),
+     text)
+}
+
+struct PhotoOperationsTests {
+    @Test func deletableMapsPhotoItem() {
+        let root = URL(filePath: "/archive")
+        let item = PhotoItem.fixture(name: "IMG_0007.MOV", size: 42, group: "G")
+        let d = deletable(item, archiveRoot: root)
+        #expect(d.kind == .photo)
+        #expect(d.identifier == item.key.description)
+        #expect(d.name == "IMG_0007.MOV")
+        #expect(d.bytes == 42)
+        #expect(d.groupID == "G")
+        #expect(d.archiveURL == ArchiveLayout.photoURL(root: root, name: "IMG_0007.MOV", created: item.key.created))
+    }
+
+    @Test func deletionOutcomeFollowsDeletionMode() {
+        #expect(photoDeletionOutcome(.recentlyDeleted) == .pendingRecentlyDeleted)
+        #expect(photoDeletionOutcome(.permanent) == .freed)
+    }
+
+    @Test func exportPlacesMainAndAttachmentTogether() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
+        let r = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(r.exportedOnly == [p.0.key.description])
+        let main = env.archived(p.0)
+        #expect(env.text(main) == "MAIN")
+        #expect(env.text(main.deletingLastPathComponent().appending(path: "IMG_0001.AAE")) == "EDIT")
+        #expect(env.archiveFiles().count == 2)
+        #expect(main.path.contains("/Фото/"))
+        #expect(!env.hiddenLeftovers)
+        #expect(env.source.remaining == ["IMG_0001.HEIC"])
+    }
+
+    @Test func repeatedExportDoesNotDuplicate() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
+        _ = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        _ = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(env.archiveFiles().count == 2)
+    }
+
+    @Test func deleteWithCopyRemovesOnlyVerified() async throws {
+        let a = photo("IMG_0001.HEIC", "AAA"), b = photo("IMG_0002.HEIC", "BBB")
+        let env = PhotoEnv([a, b], dcimOverride: ["/DCIM/100APPLE/IMG_0002.HEIC": "XXX"])
+        let r = try await env.ops.delete([a.0, b.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(r.deleted == [a.0.key.description])
+        #expect(r.failedVerification == [b.0.key.description])
+        #expect(env.source.remaining == ["IMG_0002.HEIC"])
+        #expect(env.text(env.archived(a.0)) == "AAA")
+        #expect(try env.journal.totals().pending == 3)
+    }
+
+    @Test func selectingOneLivePhotoMemberDeletesBoth() async throws {
+        let heic = photo("IMG_0003.HEIC", "PHOTO", group: "L"), mov = photo("IMG_0003.MOV", "VIDEO", group: "L")
+        let other = photo("IMG_0004.HEIC", "KEEP")
+        let env = PhotoEnv([heic, mov, other])
+        let r = try await env.ops.delete([heic.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(Set(r.deleted) == [heic.0.key.description, mov.0.key.description])
+        #expect(env.source.remaining == ["IMG_0004.HEIC"])
+        #expect(env.source.deleteCalls == [["IMG_0003.HEIC", "IMG_0003.MOV"]])
+        #expect(env.text(env.archived(mov.0)) == "VIDEO")
+    }
+
+    @Test func missingDCIMPathFailsVerificationAndKeepsPhoto() async throws {
+        let p = photo("IMG_0005.HEIC", "MAIN", dcim: false)
+        let env = PhotoEnv([p])
+        let r = try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(r.failedVerification == [p.0.key.description])
+        #expect(r.deleted.isEmpty)
+        #expect(env.source.remaining == ["IMG_0005.HEIC"])
+        #expect(env.source.deleteCalls.isEmpty)
+    }
+
+    @Test func permanentModeRecordsFreed() async throws {
+        let p = photo("IMG_0001.HEIC", "AAA")
+        let env = PhotoEnv([p], deletionMode: .permanent)
+        _ = try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: false, archiveRoot: nil)
+        #expect(try env.journal.totals() == JournalTotals(freed: 3, pending: 0))
+    }
+
+    @Test func deleteWithoutCopyNeedsNoArchiveAndDownloadsNothing() async throws {
+        let p = photo("IMG_0001.HEIC", "AAA")
+        let env = PhotoEnv([p])
+        let r = try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: false, archiveRoot: nil)
+        #expect(r.deleted == [p.0.key.description])
+        #expect(env.source.remaining.isEmpty)
+        #expect(env.archiveFiles().isEmpty)
+    }
+
+    @Test func deleteWithCopyRequiresArchiveRoot() async throws {
+        let p = photo("IMG_0001.HEIC", "AAA")
+        let env = PhotoEnv([p])
+        await #expect(throws: PhotoOperationError.noArchiveRoot) {
+            try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: true, archiveRoot: nil)
+        }
+        #expect(env.source.remaining == ["IMG_0001.HEIC"])
+    }
+
+    @Test func deleteErrorWithNothingDeletedIsFailed() async throws {
+        let p = photo("IMG_0001.HEIC", "AAA")
+        let env = PhotoEnv([p])
+        env.source.deleteError = DeviceError.disconnected
+        await #expect(throws: DeviceError.disconnected) {
+            try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        }
+        #expect(try env.journal.all().first?.outcome == .failed)
+        // Копия сделана до удаления и осталась в архиве.
+        #expect(env.text(env.archived(p.0)) == "AAA")
+    }
+
+    // MARK: - Адаптер напрямую
+
+    @Test func adapterDeleteReturnsDeletedEvenIfSomeIdentifiersUnknown() async throws {
+        let p = photo("IMG_0001.HEIC", "AAA")
+        let env = PhotoEnv([p])
+        let adapter = PhotoDeleteAdapter(
+            source: env.source, media: env.media, itemsByID: [p.0.key.description: p.0],
+            stashDirectory: env.root.appending(path: "stash"))
+        let known = deletable(p.0, archiveRoot: env.root)
+        let unknown = deletable(PhotoItem.fixture(name: "GHOST.HEIC"), archiveRoot: env.root)
+        let deleted = try await adapter.operations.delete([known, unknown])
+        #expect(deleted == [p.0.key.description])
+    }
+
+    @Test func adapterDeleteThrowsWhenNothingKnown() async throws {
+        let env = PhotoEnv([])
+        let adapter = PhotoDeleteAdapter(
+            source: env.source, media: env.media, itemsByID: [:], stashDirectory: env.root.appending(path: "stash"))
+        await #expect(throws: PhotoOperationError.self) {
+            _ = try await adapter.operations.delete([deletable(PhotoItem.fixture(), archiveRoot: env.root)])
+        }
+        #expect(env.source.deleteCalls.isEmpty)
+    }
+
+    @Test func adapterFreeSpaceCreatesRootAndReadsVolume() throws {
+        let env = PhotoEnv([])
+        let adapter = PhotoDeleteAdapter(
+            source: env.source, media: env.media, itemsByID: [:], stashDirectory: env.root.appending(path: "stash"))
+        let root = env.root.appending(path: "new-archive")
+        let free = try adapter.operations.freeSpace(root)
+        #expect(free > 0)
+        #expect(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    @Test func attachmentPlacementFailureBecomesJournalNote() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
+        let stash = env.root.appending(path: "stash")
+        let adapter = PhotoDeleteAdapter(
+            source: env.source, media: env.media, itemsByID: [p.0.key.description: p.0], stashDirectory: stash)
+        let item = deletable(p.0, archiveRoot: env.root)
+        let tmp = env.root.appending(path: "tmp/x.HEIC")
+        try FileManager.default.createDirectory(at: tmp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await adapter.operations.download(item, tmp)
+        #expect(env.text(tmp) == "MAIN")
+        // Копия «лежит» в несуществующей папке — спутник поставить некуда.
+        let entry = try env.journal.insert(.fixture(
+            identifier: item.identifier, copyPath: env.root.appending(path: "gone/IMG_0001.HEIC").path,
+            outcome: .exportedOnly, note: "был"))
+        adapter.placeAttachments(journal: env.journal, afterID: 0)
+        let saved = try #require(try env.journal.all().first { $0.id == entry.id })
+        #expect(saved.outcome == .exportedOnly)
+        #expect(saved.note?.hasPrefix("был; спутники не перенесены: ") == true)
+        #expect(!FileManager.default.fileExists(atPath: stash.path))
+    }
+}

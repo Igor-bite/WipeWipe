@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import WipeCore
 
@@ -256,5 +257,67 @@ struct PipelineEnv {
 
     func outcomes() throws -> [String: Outcome] {
         Dictionary(uniqueKeysWithValues: try journal.all().map { ($0.identifier, $0.outcome) })
+    }
+}
+
+/// Фейковый `PhotoSource`: файлы в памяти, спутники AAE/XMP, удаление расширяется до групп (как у настоящего).
+final class FakePhotoSource: PhotoSource, @unchecked Sendable {
+    let deletionMode: DeletionMode
+    private let lock = NSLock()
+    private var items: [PhotoItem]
+    private var contents: [PhotoKey: Data]
+    /// Ключ → имя спутника → содержимое.
+    private var attachments: [PhotoKey: [String: Data]]
+    private var _deleteCalls: [[String]] = []
+    private var _deleteError: (any Error)?
+
+    init(
+        items: [(PhotoItem, String)], attachments: [PhotoKey: [String: String]] = [:],
+        deletionMode: DeletionMode = .recentlyDeleted
+    ) {
+        self.items = items.map(\.0)
+        self.contents = Dictionary(uniqueKeysWithValues: items.map { ($0.0.key, Data($0.1.utf8)) })
+        self.attachments = attachments.mapValues { $0.mapValues { Data($0.utf8) } }
+        self.deletionMode = deletionMode
+    }
+
+    /// Имена файлов, ещё лежащих на «телефоне» (отсортировано).
+    var remaining: [String] { lock.withLock { items.map(\.key.name).sorted() } }
+    /// Имена из каждого вызова `delete`.
+    var deleteCalls: [[String]] { lock.withLock { _deleteCalls } }
+    /// Если задано — `delete` бросает эту ошибку, ничего не удаляя.
+    var deleteError: (any Error)? {
+        get { lock.withLock { _deleteError } }
+        set { lock.withLock { _deleteError = newValue } }
+    }
+
+    func catalog() async throws -> [PhotoItem] { lock.withLock { items } }
+
+    func analysisImage(for item: PhotoItem, maxPixel: Int) async throws -> CGImage {
+        throw DeviceError.service("нет превью")
+    }
+
+    func download(_ item: PhotoItem, to directory: URL) async throws -> URL {
+        let (data, extra): (Data?, [String: Data]) = lock.withLock { (contents[item.key], attachments[item.key] ?? [:]) }
+        guard let data else { throw DeviceError.service("нет на телефоне: \(item.key.name)") }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let main = ArchiveLayout.uniqued(directory.appending(path: item.key.name))
+        try data.write(to: main, options: .withoutOverwriting)
+        for (name, d) in extra {
+            try d.write(to: ArchiveLayout.uniqued(directory.appending(path: name)), options: .withoutOverwriting)
+        }
+        return main
+    }
+
+    func delete(_ selected: [PhotoItem]) async throws -> Set<PhotoKey> {
+        try lock.withLock {
+            _deleteCalls.append(selected.map(\.key.name))
+            if let _deleteError { throw _deleteError }
+            let targets = Set(expandGroups(selected, in: items).map(\.key))
+            let deleted = Set(items.map(\.key)).intersection(targets)
+            items.removeAll { deleted.contains($0.key) }
+            for k in deleted { contents[k] = nil; attachments[k] = nil }
+            return deleted
+        }
     }
 }

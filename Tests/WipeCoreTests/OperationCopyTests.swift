@@ -1,0 +1,53 @@
+import Foundation
+import Testing
+@testable import WipeCore
+
+struct OperationCopyTests {
+    @Test func deleteSummaryBasic() {
+        let r = PipelineReport(deleted: ["a", "b"], failedVerification: ["c"])
+        #expect(RussianCopy.deleteSummary(r) == "Удалено 2, не прошли сверку 1 — оставлены на iPhone")
+    }
+
+    @Test func deleteSummaryWithExportedAndFailed() {
+        let r = PipelineReport(deleted: ["a"], exportedOnly: ["b"], failed: ["c", "d"])
+        #expect(RussianCopy.deleteSummary(r)
+            == "Удалено 1, не прошли сверку 0 — оставлены на iPhone; только выгружено 1; не удалось обработать 2 файла")
+    }
+
+    @Test func exportSummary() {
+        #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a"])) == "Выгружено 1 файл на Mac")
+        #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a", "b", "c", "d", "e"], failedVerification: ["f"], failed: ["g", "h"]))
+            == "Выгружено 5 файлов на Mac; не прошли сверку 1; не удалось скопировать 2 файла")
+    }
+
+    @Test func insufficientSpaceText() {
+        #expect(RussianCopy.operationError(PipelineError.insufficientSpace(needed: 2_000_000_000, available: 1_500_000_000))
+            == "Недостаточно места в архиве: нужно 2\u{A0}ГБ, доступно 1,5\u{A0}ГБ")
+        #expect(RussianCopy.operationError(PhotoOperationError.noArchiveRoot) == "Выберите папку архива в настройках")
+    }
+
+    @Test func cancellationAndDeviceErrorTexts() {
+        #expect(RussianCopy.operationError(CancellationError()) == "Операция отменена")
+        #expect(RussianCopy.operationError(DeviceError.disconnected) == "iPhone отключён")
+        #expect(RussianCopy.operationError(DeviceError.locked) == "Разблокируйте iPhone")
+        #expect(RussianCopy.operationError(DeviceError.service("таймаут")) == "Ошибка iPhone: таймаут")
+    }
+
+    @Test func photoDeletionWarnings() {
+        #expect(RussianCopy.photoDeletionWarning(.recentlyDeleted)
+            == "Фото попадут в „Недавно удалённые“ на iPhone. Место освободится после очистки альбома.")
+        #expect(RussianCopy.photoDeletionWarning(.permanent) == "Удаление безвозвратно.")
+    }
+
+    @Test func confirmDisabledReason() {
+        let root = URL(filePath: "/archive")
+        #expect(RussianCopy.confirmDisabledReason(keepCopy: true, archiveRoot: nil) == "Выберите папку архива в настройках")
+        #expect(RussianCopy.confirmDisabledReason(keepCopy: false, archiveRoot: nil) == nil)
+        #expect(RussianCopy.confirmDisabledReason(keepCopy: true, archiveRoot: root) == nil)
+        #expect(RussianCopy.journalUnavailable == "Журнал недоступен")
+    }
+
+    @Test func photosTotal() {
+        #expect(RussianCopy.photosTotal(count: 3, bytes: 1_200_000) == "3 фото, 1,2\u{A0}МБ")
+    }
+}

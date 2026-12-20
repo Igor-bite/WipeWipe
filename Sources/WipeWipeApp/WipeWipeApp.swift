@@ -56,6 +56,7 @@ struct RootView: View {
         } else {
             switch model.selection ?? .overview {
             case .overview: OverviewView(model: model)
+            case .photos(.all): PhotosView(model: model, filter: .all)
             case .photos, .apps, .journal:
                 ContentUnavailableView("Скоро", systemImage: "hourglass",
                                        description: Text("Раздел появится в одной из следующих версий"))

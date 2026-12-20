@@ -37,7 +37,20 @@ final class AppModel {
     var storageError: String?
     var selection: SidebarItem? = .overview
 
-    @ObservationIgnored private var photoSources: [String: ImageCapturePhotoSource] = [:]
+    /// Каталог фото текущего iPhone (`photosUDID`); пусто, пока не загружен.
+    var photos: [PhotoItem] = []
+    var photosUDID: String?
+    var photosLoading = false
+    var photosError: String?
+    /// Название идущей операции над фото (одна за раз); nil — свободно.
+    var photoOperation: String?
+    /// Сводка последней операции (показывается alert'ом).
+    var photoOperationResult: PhotoOperationResult?
+
+    /// Превью сетки: кэш в памяти + не больше 4 запросов к iPhone одновременно.
+    @ObservationIgnored let thumbnails = ThumbnailLoader()
+    @ObservationIgnored var photoTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var photoBackends: [String: PhotoBackend] = [:]
     @ObservationIgnored private var pendingSources: Set<String> = []
     @ObservationIgnored private var storageTask: Task<Void, Never>?
     @ObservationIgnored private var lastReadyUDID: String?
@@ -61,6 +74,12 @@ final class AppModel {
     }
 
     private final class Box { weak var model: AppModel? }
+
+    /// Камера ImageCaptureCore + DCIM только для чтения (сверка копий) одного iPhone.
+    struct PhotoBackend {
+        let source: ImageCapturePhotoSource
+        let media: any ReadOnlyRemoteFileSystem
+    }
 
     var deviceInfo: DeviceInfo? {
         if case .ready(let info, _) = session.state { return info }
@@ -99,6 +118,9 @@ final class AppModel {
             lastReadyUDID = nil
             storage = nil; photoBytes = nil; appBytes = nil
         }
+        if photosUDID != nil, photosUDID != deviceInfo?.udid {
+            photos = []; photosUDID = nil; photosError = nil; photoBytes = nil
+        }
     }
 
     func refreshStorageInBackground() {
@@ -123,7 +145,7 @@ final class AppModel {
     // MARK: Кэш источников фото
 
     private func cameraStatus(for udid: String) -> CameraStatus {
-        if let source = photoSources[udid] { return source.cameraStatus }
+        if let backend = photoBackends[udid] { return backend.source.cameraStatus }
         guard pendingSources.insert(udid).inserted else { return .absent }
         Task { @MainActor in
             defer { pendingSources.remove(udid) }
@@ -134,7 +156,7 @@ final class AppModel {
                 source.startBrowsing()
                 // Устройство могло исчезнуть, пока шёл запрос.
                 guard photoSourcesToKeep(for: session.state, cached: [udid]).contains(udid) else { return }
-                photoSources[udid] = source
+                photoBackends[udid] = PhotoBackend(source: source, media: media)
             } catch {
                 // Остаёмся absent; повтор на следующем опросе.
             }
@@ -144,7 +166,34 @@ final class AppModel {
 
     /// Убирает источники устройств, которых больше нет (только при noDevice/choose).
     private func pruneSources() {
-        let keep = photoSourcesToKeep(for: session.state, cached: Set(photoSources.keys))
-        for udid in photoSources.keys where !keep.contains(udid) { photoSources[udid] = nil }
+        let keep = photoSourcesToKeep(for: session.state, cached: Set(photoBackends.keys))
+        for udid in photoBackends.keys where !keep.contains(udid) { photoBackends[udid] = nil }
+    }
+
+    // MARK: Фото
+
+    /// Источник фото текущего iPhone, если камера уже готова.
+    var currentPhotoBackend: PhotoBackend? {
+        guard case .ready(let info, photosAvailable: true) = session.state else { return nil }
+        return photoBackends[info.udid]
+    }
+
+    /// Перечитывает каталог; `photoBytes` — сумма размеров.
+    func loadPhotos() async {
+        guard let udid = deviceInfo?.udid, let backend = currentPhotoBackend, !photosLoading else { return }
+        photosLoading = true
+        defer { photosLoading = false }
+        thumbnails.forgetFailures()
+        do {
+            let items = try await backend.source.catalog()
+            guard deviceInfo?.udid == udid else { return }
+            photos = items
+            photosUDID = udid
+            photoBytes = items.reduce(0) { $0 + $1.key.size }
+            photosError = nil
+        } catch {
+            guard deviceInfo?.udid == udid else { return }
+            photosError = "Не удалось прочитать фото: \(RussianCopy.operationError(error))"
+        }
     }
 }

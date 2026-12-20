@@ -1,0 +1,69 @@
+import Foundation
+
+/// Тексты операций выгрузки/удаления (сводки, предупреждения, причины недоступности).
+extension RussianCopy {
+    public static let journalUnavailable = "Журнал недоступен"
+    public static let chooseArchiveFolder = "Выберите папку архива в настройках"
+
+    /// «Удалено N, не прошли сверку M — оставлены на iPhone» (+ выгруженные без удаления и сбои, если есть).
+    public static func deleteSummary(_ r: PipelineReport) -> String {
+        var parts = ["Удалено \(r.deleted.count), не прошли сверку \(r.failedVerification.count) — оставлены на iPhone"]
+        if !r.exportedOnly.isEmpty { parts.append("только выгружено \(r.exportedOnly.count)") }
+        if !r.failed.isEmpty { parts.append("не удалось обработать \(files(r.failed.count))") }
+        return parts.joined(separator: "; ")
+    }
+
+    /// «Выгружено N файлов на Mac» (+ не прошедшие сверку и сбои, если есть).
+    public static func exportSummary(_ r: PipelineReport) -> String {
+        var parts = ["Выгружено \(files(r.exportedOnly.count)) на Mac"]
+        if !r.failedVerification.isEmpty { parts.append("не прошли сверку \(r.failedVerification.count)") }
+        if !r.failed.isEmpty { parts.append("не удалось скопировать \(files(r.failed.count))") }
+        return parts.joined(separator: "; ")
+    }
+
+    public static func operationError(_ error: any Error) -> String {
+        switch error {
+        case PipelineError.insufficientSpace(let needed, let available):
+            "Недостаточно места в архиве: нужно \(bytes(needed)), доступно \(bytes(available))"
+        case PhotoOperationError.noArchiveRoot:
+            chooseArchiveFolder
+        case PhotoOperationError.unknownItem(let name):
+            "Фото нет в текущем каталоге: \(name)"
+        case PhotoOperationError.noDCIMPath(let name):
+            "Файл не найден в DCIM: \(name)"
+        case is CancellationError:
+            "Операция отменена"
+        case let e as DeviceError:
+            switch e {
+            case .notFound: "Подключите iPhone кабелем"
+            case .notTrusted, .pairingPending: "Разблокируйте iPhone и нажмите „Доверять“"
+            case .locked: "Разблокируйте iPhone"
+            case .disconnected: "iPhone отключён"
+            case .service(let s): "Ошибка iPhone: \(s)"
+            }
+        default:
+            error.localizedDescription
+        }
+    }
+
+    public static func photoDeletionWarning(_ mode: DeletionMode) -> String {
+        switch mode {
+        case .recentlyDeleted: "Фото попадут в „Недавно удалённые“ на iPhone. Место освободится после очистки альбома."
+        case .permanent: "Удаление безвозвратно."
+        }
+    }
+
+    /// Почему нельзя подтвердить удаление: с копией нужна папка архива.
+    public static func confirmDisabledReason(keepCopy: Bool, archiveRoot: URL?) -> String? {
+        keepCopy && archiveRoot == nil ? chooseArchiveFolder : nil
+    }
+
+    /// «N фото, X»
+    public static func photosTotal(count: Int, bytes b: Int64) -> String {
+        "\(count) фото, \(bytes(b))"
+    }
+
+    private static func files(_ n: Int) -> String {
+        "\(n) \(plural(n, "файл", "файла", "файлов"))"
+    }
+}
