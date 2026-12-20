@@ -86,6 +86,16 @@ public final class ImageCapturePhotoSource: PhotoSource {
         if camera?.hasOpenSession == true { camera?.requestCloseSession() }
     }
 
+    /// Запускает поиск камер (идемпотентно); нужен, чтобы `cameraStatus` работал до первого `catalog()`.
+    public func startBrowsing() {
+        if !browser.isBrowsing { browser.start() }
+        for device in browser.devices ?? [] { deviceAdded(device) }
+    }
+
+    public var cameraStatus: CameraStatus {
+        DeviceAccess.cameraStatus(found: camera != nil, restricted: camera?.isAccessRestrictedAppleDevice == true)
+    }
+
     // MARK: PhotoSource
 
     public func catalog() async throws -> [PhotoItem] {
@@ -326,7 +336,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
     }
 
     private func open() async throws {
-        if !browser.isBrowsing { browser.start() }
+        startBrowsing()
         let cam = try await findCamera()
         if cam.isAccessRestrictedAppleDevice { throw DeviceError.locked }
         cam.delegate = relay

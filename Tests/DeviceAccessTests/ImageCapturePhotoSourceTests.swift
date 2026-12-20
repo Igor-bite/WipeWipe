@@ -29,3 +29,10 @@ private let stranger = PhotoItem(
 @Test func deletionModeDefaultIsConservative() {
     #expect(DeviceFindings.photoDeletionMode == .recentlyDeleted)
 }
+
+@Test func cameraStatusMapping() {
+    #expect(cameraStatus(found: false, restricted: false) == .absent)
+    #expect(cameraStatus(found: false, restricted: true) == .absent)
+    #expect(cameraStatus(found: true, restricted: true) == .restricted)
+    #expect(cameraStatus(found: true, restricted: false) == .ready)
+}

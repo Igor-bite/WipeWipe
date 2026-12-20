@@ -15,6 +15,12 @@ func cameraMatches(serial: String?, udid: String) -> Bool {
     return !s.isEmpty && s == normalizedDeviceID(udid)
 }
 
+/// Состояние камеры ImageCaptureCore для `DeviceSession`: нет совпавшей камеры → absent.
+func cameraStatus(found: Bool, restricted: Bool) -> CameraStatus {
+    guard found else { return .absent }
+    return restricted ? .restricted : .ready
+}
+
 enum AnalysisImagePlan: Equatable {
     case useThumbnail, downloadOriginal, fail
 }
