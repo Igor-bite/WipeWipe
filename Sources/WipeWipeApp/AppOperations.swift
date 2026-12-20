@@ -33,6 +33,8 @@ extension AppModel {
             appsUDID = udid
             appBytes = list.reduce(0) { $0 + $1.totalBytes }
             appsError = nil
+        } catch is CancellationError {
+            return
         } catch {
             guard deviceInfo?.udid == udid else { return }
             appsError = "Не удалось прочитать приложения: \(RussianCopy.operationError(error))"
@@ -51,7 +53,7 @@ extension AppModel {
         appOperation = "Удаляю приложения"
         appTask = Task {
             let report = await uninstaller.uninstall(chosen)
-            await loadApps()
+            await Task { await loadApps() }.value   // свежая задача: отмена не должна ломать перечитывание
             appOperation = nil
             appTask = nil
             appOperationResult = AppOperationResult(title: "Удаление", message: RussianCopy.uninstallSummary(report))

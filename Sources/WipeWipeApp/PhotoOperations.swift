@@ -14,8 +14,8 @@ extension AppModel {
         journal == nil ? RussianCopy.journalUnavailable : nil
     }
 
-    /// Почему недоступна выгрузка: журнал или папка архива.
-    var photoExportDisabledReason: String? {
+    /// Почему недоступна выгрузка (фото и файлы приложений): журнал или папка архива.
+    var exportDisabledReason: String? {
         photoOperationsUnavailableReason ?? (settings.archiveRoot == nil ? RussianCopy.chooseArchiveFolder : nil)
     }
 

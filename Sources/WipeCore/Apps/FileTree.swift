@@ -111,3 +111,24 @@ public enum FileTreeLoader {
         return result
     }
 }
+
+/// Состояние дерева Documents одного приложения в интерфейсе.
+public enum AppFileTreeState: Equatable, Sendable {
+    case loading
+    case loaded([FileNode])
+    case failed(String)
+
+    /// Итог чтения. Отмена — не ошибка: прежнее дерево остаётся, а если его не было — состояние
+    /// сбрасывается (nil), чтобы следующее раскрытие прочитало заново.
+    public static func after(load result: Result<[FileNode], any Error>, previous: AppFileTreeState?, describe: (any Error) -> String) -> AppFileTreeState? {
+        switch result {
+        case .success(let nodes): return .loaded(nodes)
+        case .failure(let error):
+            if error is CancellationError {
+                if case .loaded? = previous { return previous }
+                return nil
+            }
+            return .failed(describe(error))
+        }
+    }
+}

@@ -47,3 +47,24 @@ import Testing
         await #expect(throws: FileTreeError.self) { _ = try await FileTreeLoader.load(fs) }
     }
 }
+
+@Suite struct AppFileTreeStateTests {
+    private let node = FileNode(path: "/Documents/a", name: "a", isDirectory: false, size: 1, children: nil)
+    private func after(_ r: Result<[FileNode], any Error>, _ prev: AppFileTreeState?) -> AppFileTreeState? {
+        AppFileTreeState.after(load: r, previous: prev) { "\($0)" }
+    }
+
+    @Test func cancellationKeepsLoadedTree() {
+        #expect(after(.failure(CancellationError()), .loaded([node])) == .loaded([node]))
+    }
+
+    @Test func cancellationOfFirstLoadResetsToNil() {
+        #expect(after(.failure(CancellationError()), .loading) == nil)
+        #expect(after(.failure(CancellationError()), nil) == nil)
+    }
+
+    @Test func errorAndSuccess() {
+        #expect(after(.failure(FileTreeError.tooDeep(path: "x")), .loaded([node])) != .loaded([node]))
+        #expect(after(.success([node]), .loading) == .loaded([node]))
+    }
+}

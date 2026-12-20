@@ -268,8 +268,8 @@ struct AppsView: View {
             } label: {
                 Label("Выгрузить на Mac", systemImage: "square.and.arrow.down")
             }
-            .disabled(chosenFiles == nil || busy || model.photoExportDisabledReason != nil)
-            .help(model.photoExportDisabledReason ?? "Скопировать выбранные файлы в архив на Mac со сверкой")
+            .disabled(chosenFiles == nil || busy || model.exportDisabledReason != nil)
+            .help(model.exportDisabledReason ?? "Скопировать выбранные файлы в архив на Mac со сверкой")
         }
         ToolbarItem {
             Button {

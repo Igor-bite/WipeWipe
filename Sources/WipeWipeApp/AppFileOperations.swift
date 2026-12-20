@@ -1,13 +1,6 @@
 import Foundation
 import WipeCore
 
-/// Состояние дерева Documents одного приложения.
-enum AppFileTreeState: Equatable {
-    case loading
-    case loaded([FileNode])
-    case failed(String)
-}
-
 extension AppModel {
     /// Читает дерево Documents (лениво, при раскрытии строки). `force` — перечитать после операции,
     /// старое дерево остаётся на экране, пока идёт чтение.
@@ -17,17 +10,18 @@ extension AppModel {
         appFilesLoading.insert(bundleID)
         defer { appFilesLoading.remove(bundleID) }
         if appFileTrees[bundleID] == nil { appFileTrees[bundleID] = .loading }
+        let result: Result<[FileNode], any Error>
         do {
             let fs = try await bridge.appDocuments(udid: udid, bundleID: bundleID)
-            let entries = try await FileTreeLoader.load(fs)
-            guard deviceInfo?.udid == udid else { return }
-            appFileTrees[bundleID] = .loaded(FileTree.build(entries))
+            result = .success(FileTree.build(try await FileTreeLoader.load(fs)))
         } catch {
-            guard deviceInfo?.udid == udid else { return }
-            let message = error as? FileTreeError == nil
-                ? RussianCopy.operationError(error)
-                : "Слишком глубокая вложенность папок (больше \(FileTreeLoader.maxDepth) уровней)"
-            appFileTrees[bundleID] = .failed(message)
+            result = .failure(error)
+        }
+        guard deviceInfo?.udid == udid else { return }
+        appFileTrees[bundleID] = AppFileTreeState.after(load: result, previous: appFileTrees[bundleID]) { error in
+            error is FileTreeError
+                ? "Слишком глубокая вложенность папок (больше \(FileTreeLoader.maxDepth) уровней)"
+                : RussianCopy.operationError(error)
         }
     }
 
@@ -72,8 +66,11 @@ extension AppModel {
             } catch {
                 message = RussianCopy.operationError(error)
             }
-            await loadAppFiles(bundleID, force: true)
-            await loadApps()
+            // Отмена уже могла прервать эту задачу: перечитывание идёт в свежей, не отменённой.
+            await Task {
+                await loadAppFiles(bundleID, force: true)
+                await loadApps()
+            }.value
             appOperation = nil
             appTask = nil
             appOperationResult = AppOperationResult(title: title, message: message)

@@ -100,8 +100,8 @@ struct PhotosView: View {
             Button { model.exportPhotos(expandedSelection) } label: {
                 Label("Выгрузить на Mac", systemImage: "square.and.arrow.down")
             }
-            .disabled(selection.isEmpty || busy || model.photoExportDisabledReason != nil)
-            .help(model.photoExportDisabledReason ?? "Скопировать выбранное в архив на Mac со сверкой")
+            .disabled(selection.isEmpty || busy || model.exportDisabledReason != nil)
+            .help(model.exportDisabledReason ?? "Скопировать выбранное в архив на Mac со сверкой")
         }
         ToolbarItem {
             Button {

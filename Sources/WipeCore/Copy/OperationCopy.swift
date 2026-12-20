@@ -7,15 +7,16 @@ extension RussianCopy {
 
     /// «Удалено N, не прошли сверку M — оставлены на iPhone» (+ выгруженные без удаления и сбои, если есть).
     public static func deleteSummary(_ r: PipelineReport) -> String {
-        var parts = ["Удалено \(r.deleted.count), не прошли сверку \(r.failedVerification.count) — оставлены на iPhone"]
-        if !r.exportedOnly.isEmpty { parts.append("только выгружено \(r.exportedOnly.count)") }
-        if !r.failed.isEmpty { parts.append("не удалось обработать \(files(r.failed.count))") }
-        return parts.joined(separator: "; ")
+        deleteSummary(r, deleted: "\(r.deleted.count)")
     }
 
-    /// «Удалено N файлов, не прошли сверку M — оставлены на iPhone» (+ выгруженные без удаления и сбои).
+    /// То же, но «Удалено N файлов».
     public static func deleteFilesSummary(_ r: PipelineReport) -> String {
-        var parts = ["Удалено \(files(r.deleted.count)), не прошли сверку \(r.failedVerification.count) — оставлены на iPhone"]
+        deleteSummary(r, deleted: files(r.deleted.count))
+    }
+
+    private static func deleteSummary(_ r: PipelineReport, deleted: String) -> String {
+        var parts = ["Удалено \(deleted), не прошли сверку \(r.failedVerification.count) — оставлены на iPhone"]
         if !r.exportedOnly.isEmpty { parts.append("только выгружено \(r.exportedOnly.count)") }
         if !r.failed.isEmpty { parts.append("не удалось обработать \(files(r.failed.count))") }
         return parts.joined(separator: "; ")
