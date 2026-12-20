@@ -101,3 +101,22 @@ struct JournalReconcileTests {
         #expect(try j.totals() == JournalTotals(freed: 22, pending: 0))
     }
 }
+
+struct JournalTotalsFinalRowsTests {
+    @Test func freedThenLaterFailedStaysFreed() throws {
+        let j = try JournalStore.inMemory()
+        let t = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t, outcome: .freed))
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t.addingTimeInterval(5), outcome: .failed))
+        #expect(try j.totals() == JournalTotals(freed: 40, pending: 0))
+    }
+
+    @Test func pendingThenLaterExportedOnlyStaysPending() throws {
+        let j = try JournalStore.inMemory()
+        let t = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t, outcome: .pendingRecentlyDeleted))
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t.addingTimeInterval(5), outcome: .exportedOnly))
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t.addingTimeInterval(6), outcome: .deleting))
+        #expect(try j.totals() == JournalTotals(freed: 0, pending: 40))
+    }
+}

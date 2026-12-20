@@ -87,6 +87,9 @@ public final class JournalStore: Sendable {
                 );
                 """)
         }
+        migrator.registerMigration("v2") { db in
+            try db.execute(sql: "CREATE INDEX journal_identity ON journal(kind, identifier, date, id)")
+        }
         try migrator.migrate(queue)
     }
 
@@ -128,7 +131,8 @@ public final class JournalStore: Sendable {
         }
     }
 
-    /// Каждая пара (kind, identifier) считается один раз по своей последней записи (дата, затем id).
+    /// Учитываются только записи `freed`/`pendingRecentlyDeleted`: для каждой пары (kind, identifier) решает
+    /// последняя из них (дата, затем id); остальные исходы на итоги не влияют.
     public func totals() throws -> JournalTotals {
         try queue.read { db in
             let sums = try Row.fetchOne(
@@ -138,9 +142,10 @@ public final class JournalStore: Sendable {
                       COALESCE(SUM(CASE WHEN outcome = 'freed' THEN bytes END), 0) AS freed,
                       COALESCE(SUM(CASE WHEN outcome = 'pendingRecentlyDeleted' THEN bytes END), 0) AS pending
                     FROM journal j
-                    WHERE NOT EXISTS (
+                    WHERE j.outcome IN ('freed', 'pendingRecentlyDeleted') AND NOT EXISTS (
                       SELECT 1 FROM journal n
                       WHERE n.kind = j.kind AND n.identifier = j.identifier
+                        AND n.outcome IN ('freed', 'pendingRecentlyDeleted')
                         AND (n.date > j.date OR (n.date = j.date AND n.id > j.id))
                     )
                     """)

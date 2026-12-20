@@ -42,7 +42,7 @@ final class AppModel {
     let bridge: IMDBridge
     /// nil, если журнал не открылся (см. `journalError`): приложение остаётся пригодным для просмотра.
     let journal: JournalStore?
-    let journalError: String?
+    private(set) var journalError: String?
     var settings: AppSettings {
         didSet {
             settings.save()
@@ -153,14 +153,18 @@ final class AppModel {
     }
 
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var journalGeneration = 0
 
     func start() {
         guard !started else { return }
         started = true
-        reconcileJournalAtLaunch()
-        session.start()
-        // Реакция на смену состояния: опрос идёт в DeviceSession, поэтому следим наблюдением.
-        observeState()
+        // Операции возможны только после восстановления журнала: сначала он, потом опрос iPhone.
+        Task {
+            await reconcileJournalAtLaunch()
+            session.start()
+            // Реакция на смену состояния: опрос идёт в DeviceSession, поэтому следим наблюдением.
+            observeState()
+        }
     }
 
     private func observeState() {
@@ -204,31 +208,50 @@ final class AppModel {
     }
 
     /// При запуске: прерванные удаления → «ошибка», ожидающие очистки старше 30 дней → «освобождено» (iOS сам
-    /// чистит альбом); затем читает журнал.
-    private func reconcileJournalAtLaunch() {
+    /// чистит альбом); затем читает журнал. Возвращается, когда всё закончено.
+    private func reconcileJournalAtLaunch() async {
         guard let journal else { return }
-        Task {
-            await Task.detached {
-                _ = try? journal.reconcileInterrupted(note: RussianCopy.interruptedNote)
-                try? journal.markPendingFreed(olderThan: Date().addingTimeInterval(-30 * 24 * 3600))
-            }.value
-            await refreshJournal()
-        }
+        let failure: String? = await Task.detached {
+            do {
+                _ = try journal.reconcileInterrupted(note: RussianCopy.interruptedNote)
+                try journal.markPendingFreed(olderThan: Date().addingTimeInterval(-30 * 24 * 3600))
+                return nil
+            } catch {
+                return "Журнал: не удалось восстановить прерванные записи: \(error.localizedDescription)"
+            }
+        }.value
+        if let failure { journalError = failure }
+        await refreshJournal()
     }
 
     /// Перечитывает журнал вне главного актора; вызывается после каждой операции.
     func refreshJournal() async {
         guard let journal else { return }
-        let result = await Task.detached { (try? journal.totals(), try? journal.all()) }.value
-        if let totals = result.0 { journalTotals = totals }
-        if let entries = result.1 { journalEntries = entries }
+        journalGeneration += 1
+        let generation = journalGeneration
+        let result: Result<(JournalTotals, [JournalEntry]), Error> = await Task.detached {
+            Result { (try journal.totals(), try journal.all()) }
+        }.value
+        guard generation == journalGeneration else { return }   // пришёл более свежий запрос
+        switch result {
+        case .success(let (totals, entries)):
+            journalTotals = totals
+            journalEntries = entries
+        case .failure(let error):
+            journalError = "Журнал: не удалось прочитать записи: \(error.localizedDescription)"
+        }
     }
 
     /// «Я очистил альбом»: все ожидающие записи становятся освобождёнными.
     func markRecentlyDeletedCleared() {
         guard let journal else { return }
         Task {
-            await Task.detached { try? journal.markPendingFreed(olderThan: nil) }.value
+            let failure: String? = await Task.detached {
+                do { try journal.markPendingFreed(olderThan: nil); return nil } catch {
+                    return "Журнал: не удалось отметить очистку альбома: \(error.localizedDescription)"
+                }
+            }.value
+            if let failure { journalError = failure }
             await refreshJournal()
             await refreshStorage()
         }

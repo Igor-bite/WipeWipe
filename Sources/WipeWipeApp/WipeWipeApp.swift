@@ -26,6 +26,8 @@ struct RootView: View {
         }
         // Каталог (а за ним анализ) грузится, как только камера iPhone готова, на любом экране.
         .task(id: model.photosLoadTrigger) { await model.loadPhotosIfNeeded() }
+        // Приложения нужны обзору (сегмент «Приложения», «Тяжёлые приложения») — тоже грузим сразу.
+        .task(id: model.deviceInfo?.udid) { await model.loadAppsIfNeeded() }
         .toolbar {
             ToolbarItem(placement: .navigation) { deviceStatus }
             if let p = model.analysis.progress, p.total > 0 {
