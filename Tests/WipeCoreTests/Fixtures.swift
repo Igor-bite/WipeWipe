@@ -48,3 +48,27 @@ func tmpDir() -> URL {
     try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
 }
+
+extension PhotoKey {
+    /// Фикстурный ключ: имя задаёт идентичность, остальное — по умолчанию.
+    static func fixture(
+        _ name: String = "IMG_0001.HEIC", size: Int64 = 1_000,
+        created: Date = Date(timeIntervalSince1970: 1_700_000_000)
+    ) -> PhotoKey {
+        PhotoKey(name: name, size: size, created: created)
+    }
+}
+
+extension PhotoAnalysis {
+    /// Единственный фикстурный конструктор `PhotoAnalysis`; все параметры со значениями по умолчанию.
+    static func fixture(
+        dHash: UInt64 = 0xF0F0_F0F0_0F0F_0F0F, featurePrint: Data = Data([1, 2, 3, 4]),
+        blurVariance: Double = 250, overallScore: Float = 0.2, isUtility: Bool = false
+    ) -> PhotoAnalysis {
+        PhotoAnalysis(
+            dHash: dHash, featurePrint: featurePrint, blurVariance: blurVariance,
+            overallScore: overallScore, isUtility: isUtility)
+    }
+
+    static let fixture = PhotoAnalysis.fixture()
+}
