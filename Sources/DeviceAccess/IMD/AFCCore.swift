@@ -52,6 +52,7 @@ struct AFCCore {
         defer { afc_file_close(client, handle) }
         var buffer = [CChar](repeating: 0, count: Self.chunkSize)
         while true {
+            try Task.checkCancellation()
             var got: UInt32 = 0
             let rerr = afc_file_read(client, handle, &buffer, UInt32(Self.chunkSize), &got)
             guard rerr == AFC_E_SUCCESS else { throw mapAFC(rerr) }

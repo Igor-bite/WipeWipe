@@ -110,8 +110,7 @@ public actor AFCReadWrite: RemoteFileSystem {
 
     /// Только строго под "/Documents": сам корень удалять нельзя.
     public func remove(_ path: String) async throws {
-        let confined = try confineRemotePath(path, to: Self.allowedRoot)
-        guard confined != Self.allowedRoot else { throw DeviceError.service("path outside allowed root") }
+        let confined = try confineForRemoval(path, root: Self.allowedRoot)
         try core.remove(confined)
     }
 }

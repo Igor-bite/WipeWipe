@@ -21,3 +21,15 @@ func confinementRejects(path: String) {
         try confineRemotePath(path, to: "/DCIM")
     }
 }
+
+@Test(arguments: ["/Documents", "/Documents/", "/Documents/..", "/Documents/../x"])
+func removalRejects(path: String) {
+    #expect(throws: DeviceError.service("path outside allowed root")) {
+        try confineForRemoval(path, root: "/Documents")
+    }
+}
+
+@Test func removalAccepts() throws {
+    #expect(try confineForRemoval("/Documents/a", root: "/Documents") == "/Documents/a")
+    #expect(try confineForRemoval("/Documents/a/../b", root: "/Documents") == "/Documents/b")
+}

@@ -21,3 +21,10 @@ func confineRemotePath(_ path: String, to root: String) throws -> String {
     }
     return normalized
 }
+
+/// Как `confineRemotePath`, но корень удалять нельзя: путь должен лежать строго под ним.
+func confineForRemoval(_ path: String, root: String) throws -> String {
+    let confined = try confineRemotePath(path, to: root)
+    guard confined != root else { throw DeviceError.service("path outside allowed root") }
+    return confined
+}
