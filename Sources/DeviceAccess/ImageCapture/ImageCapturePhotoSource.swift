@@ -287,6 +287,13 @@ public final class ImageCapturePhotoSource: PhotoSource {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = try await requestDownload(file, to: dir)
+        // Декодирование полноразмерного оригинала — вне главного актора; ImageCaptureCore остаётся на нём.
+        return try await Self.downsample(url, maxPixel: maxPixel, name: file.name ?? "?")
+    }
+
+    /// Уменьшает файл до длинной стороны `maxPixel` (с учётом ориентации) в пуле потоков, не на главном.
+    @concurrent
+    nonisolated static func downsample(_ url: URL, maxPixel: Int, name: String) async throws -> CGImage {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
@@ -295,7 +302,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
         ]
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
-        else { throw DeviceError.service("не удалось уменьшить оригинал: \(file.name ?? "?")") }
+        else { throw DeviceError.service("не удалось уменьшить оригинал: \(name)") }
         return image
     }
 

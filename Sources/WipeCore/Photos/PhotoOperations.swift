@@ -34,11 +34,8 @@ public final class PhotoDeleteAdapter: Sendable {
     private let itemsByID: [String: PhotoItem]
     private let stashDirectory: URL
 
-    private struct Stash {
-        var files: [String: [URL]] = [:]
-        var failures: [String: [String]] = [:]
-    }
-    private let stash = Mutex(Stash())
+    /// identifier → спутники в тайнике.
+    private let stash = Mutex<[String: [URL]]>([:])
 
     static let noteAttachmentsFailed = "спутники не перенесены: "
 
@@ -77,26 +74,26 @@ public final class PhotoDeleteAdapter: Sendable {
         let main = try await source.download(photo, to: work)
         try fm.moveItem(at: main, to: target)
 
-        let rest = (try? fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        // Спутник, который не удалось сохранить, — сбой всего элемента: удалять фото без его правок нельзя.
+        let rest = try fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
         var kept: [URL] = []
-        var failures: [String] = []
         if !rest.isEmpty {
             let dir = stashDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-            for file in rest {
-                do {
-                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                for file in rest {
                     let dest = dir.appending(path: file.lastPathComponent)
                     try fm.moveItem(at: file, to: dest)
                     kept.append(dest)
-                } catch {
-                    failures.append("\(file.lastPathComponent): \(error.localizedDescription)")
                 }
+            } catch {
+                try? fm.removeItem(at: dir)
+                throw error
             }
         }
         let replaced: [URL] = stash.withLock {
-            let old = $0.files[item.identifier] ?? []
-            $0.files[item.identifier] = kept
-            $0.failures[item.identifier] = failures.isEmpty ? nil : failures
+            let old = $0[item.identifier] ?? []
+            $0[item.identifier] = kept.isEmpty ? nil : kept
             return old
         }
         for url in replaced { try? fm.removeItem(at: url) }
@@ -124,49 +121,100 @@ public final class PhotoDeleteAdapter: Sendable {
     }
 
     /// После конвейера: спутники каждого элемента, у которого в журнале (записи с id > `afterID`) есть копия,
-    /// ставятся рядом с ней; сбой — заметка в той же записи (исход не меняется). Тайник удаляется.
-    public func placeAttachments(journal: JournalStore, afterID: Int64) {
-        let taken = stash.withLock { s -> Stash in
-            defer { s = Stash() }
+    /// ставятся рядом с ней; сбой — заметка в той же записи (исход не меняется). Остальные (копии нет —
+    /// фото осталось на iPhone) удаляются вместе с тайником.
+    ///
+    /// Журнал не прочитался — тайник не удаляется (для уже удалённых с iPhone фото это единственная копия
+    /// правок): он переносится в `rescueDirectory`, а если и это не вышло — остаётся на месте.
+    /// Возвращает, где лежат неразложенные спутники (nil — всё разложено или раскладывать нечего).
+    @discardableResult
+    public func placeAttachments(
+        journal: JournalStore, afterID: Int64, rescueDirectory: URL,
+        readEntries: (() throws -> [JournalEntry])? = nil
+    ) -> URL? {
+        let fm = FileManager.default
+        let taken = stash.withLock { s in
+            defer { s = [:] }
             return s
         }
-        defer { try? FileManager.default.removeItem(at: stashDirectory) }
-        let identifiers = Set(taken.files.keys).union(taken.failures.keys)
-        guard !identifiers.isEmpty, let entries = try? journal.all() else { return }
+        guard !taken.isEmpty else {
+            removeStash()
+            return nil
+        }
+        let entries: [JournalEntry]
+        do {
+            entries = try (readEntries ?? journal.all)()
+        } catch {
+            do {
+                try fm.createDirectory(at: rescueDirectory.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: stashDirectory, to: rescueDirectory)
+                removeStash()   // уже пустой родитель тайника
+                return rescueDirectory
+            } catch {
+                return stashDirectory
+            }
+        }
+        defer { removeStash() }
 
         var latest: [String: JournalEntry] = [:]
         for e in entries {
-            guard let id = e.id, id > afterID, e.copyPath != nil, identifiers.contains(e.identifier) else { continue }
+            guard let id = e.id, id > afterID, e.copyPath != nil, taken[e.identifier] != nil else { continue }
             if (latest[e.identifier]?.id ?? .min) < id { latest[e.identifier] = e }
         }
         for (identifier, entry) in latest {
-            guard let copyPath = entry.copyPath, let id = entry.id else { continue }
-            var failures = taken.failures[identifier] ?? []
-            let files = taken.files[identifier] ?? []
-            if !files.isEmpty {
-                failures += AttachmentPlacement.place(files, nextTo: URL(filePath: copyPath)).failures
-            }
+            guard let copyPath = entry.copyPath, let id = entry.id, let files = taken[identifier] else { continue }
+            let failures = AttachmentPlacement.place(files, nextTo: URL(filePath: copyPath)).failures
             guard !failures.isEmpty else { continue }
             let note = Self.noteAttachmentsFailed + failures.joined(separator: "; ")
             try? journal.update(id: id, outcome: entry.outcome, note: entry.note.map { "\($0); \(note)" } ?? note)
         }
+        return nil
+    }
+
+    /// Тайник и (если пуст) его общий родитель: rmdir не удаляет чужой непустой каталог.
+    private func removeStash() {
+        try? FileManager.default.removeItem(at: stashDirectory)
+        _ = stashDirectory.deletingLastPathComponent().withUnsafeFileSystemRepresentation { $0.map { rmdir($0) } }
     }
 }
 
 /// Выгрузка и удаление фото через `SafeDeletePipeline`: выбор расширяется до целых групп (Live Photo),
 /// спутники AAE/XMP ложатся рядом с копиями.
+@dynamicMemberLookup
+public struct PhotoOperationReport: Sendable, Equatable {
+    public var pipeline: PipelineReport
+    /// Спутники AAE/XMP, которые не удалось разложить рядом с копиями (журнал не прочитался): где они лежат.
+    public var unplacedAttachments: URL?
+
+    public init(pipeline: PipelineReport, unplacedAttachments: URL? = nil) {
+        self.pipeline = pipeline
+        self.unplacedAttachments = unplacedAttachments
+    }
+
+    public subscript<T>(dynamicMember path: KeyPath<PipelineReport, T>) -> T { pipeline[keyPath: path] }
+}
+
 public struct PhotoOperations: Sendable {
+    /// Тайник спутников — отдельно от `.wipewipe-tmp`, чтобы его не задела очистка временных файлов;
+    /// остатки после сбоя автоматически не удаляются.
+    static let stashDirectoryName = ".wipewipe-attachments"
     private let source: any PhotoSource
     private let media: any ReadOnlyRemoteFileSystem
     private let journal: JournalStore
+    private let readEntries: @Sendable () throws -> [JournalEntry]
 
-    public init(source: any PhotoSource, media: any ReadOnlyRemoteFileSystem, journal: JournalStore) {
+    /// `readEntries` — чтение журнала (по умолчанию `journal.all()`); подменяется в тестах.
+    public init(
+        source: any PhotoSource, media: any ReadOnlyRemoteFileSystem, journal: JournalStore,
+        readEntries: (@Sendable () throws -> [JournalEntry])? = nil
+    ) {
         self.source = source
         self.media = media
         self.journal = journal
+        self.readEntries = readEntries ?? { try journal.all() }
     }
 
-    public func export(_ selection: [PhotoItem], catalog: [PhotoItem], archiveRoot: URL) async throws -> PipelineReport {
+    public func export(_ selection: [PhotoItem], catalog: [PhotoItem], archiveRoot: URL) async throws -> PhotoOperationReport {
         try await run(selection, catalog: catalog, archiveRoot: archiveRoot) { pipeline, items in
             try await pipeline.export(items, archiveRoot: archiveRoot)
         }
@@ -175,7 +223,7 @@ public struct PhotoOperations: Sendable {
     /// Без копии папка архива не нужна (пути копий тогда не используются).
     public func delete(
         _ selection: [PhotoItem], catalog: [PhotoItem], keepCopy: Bool, archiveRoot: URL?
-    ) async throws -> PipelineReport {
+    ) async throws -> PhotoOperationReport {
         if keepCopy, archiveRoot == nil { throw PhotoOperationError.noArchiveRoot }
         let root = archiveRoot ?? FileManager.default.temporaryDirectory
         return try await run(selection, catalog: catalog, archiveRoot: root) { pipeline, items in
@@ -186,29 +234,33 @@ public struct PhotoOperations: Sendable {
     private func run(
         _ selection: [PhotoItem], catalog: [PhotoItem], archiveRoot: URL,
         _ body: (SafeDeletePipeline, [DeletableItem]) async throws -> PipelineReport
-    ) async throws -> PipelineReport {
+    ) async throws -> PhotoOperationReport {
         let expanded = expandGroups(selection, in: catalog)
         let itemsByID = Dictionary(expanded.map { ($0.key.description, $0) }, uniquingKeysWith: { first, _ in first })
-        let tempRoot = archiveRoot.appending(path: SafeDeletePipeline.tempDirectoryName, directoryHint: .isDirectory)
         let adapter = PhotoDeleteAdapter(
             source: source, media: media, itemsByID: itemsByID,
-            stashDirectory: tempRoot.appending(path: "attachments-\(UUID().uuidString)", directoryHint: .isDirectory))
+            stashDirectory: archiveRoot.appending(path: Self.stashDirectoryName, directoryHint: .isDirectory)
+                .appending(path: UUID().uuidString, directoryHint: .isDirectory))
         let pipeline = SafeDeletePipeline(
             journal: journal, ops: adapter.operations, deletionOutcome: photoDeletionOutcome(source.deletionMode))
-        let lastID = try journal.all().compactMap(\.id).max() ?? 0
+        let lastID = try readEntries().compactMap(\.id).max() ?? 0
+        let rescue = archiveRoot.appending(path: "Фото/_спутники/\(UUID().uuidString)", directoryHint: .isDirectory)
 
-        func finish() {
-            adapter.placeAttachments(journal: journal, afterID: lastID)
-            // rmdir не удаляет непустой каталог (параллельный прогон конвейера).
-            _ = tempRoot.withUnsafeFileSystemRepresentation { $0.map { rmdir($0) } }
+        func finish() -> URL? {
+            adapter.placeAttachments(journal: journal, afterID: lastID, rescueDirectory: rescue, readEntries: readEntries)
         }
         do {
             let report = try await body(pipeline, expanded.map { deletable($0, archiveRoot: archiveRoot) })
-            finish()
-            return report
+            return PhotoOperationReport(pipeline: report, unplacedAttachments: finish())
         } catch {
-            finish()
+            if let unplaced = finish() { throw PhotoOperationInterrupted(underlying: error, unplacedAttachments: unplaced) }
             throw error
         }
     }
+}
+
+/// Операция прервалась, а спутники AAE/XMP не удалось разложить: в сообщении нужно сказать, где они.
+public struct PhotoOperationInterrupted: Error {
+    public let underlying: any Error
+    public let unplacedAttachments: URL
 }

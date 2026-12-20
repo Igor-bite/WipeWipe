@@ -50,4 +50,15 @@ struct OperationCopyTests {
     @Test func photosTotal() {
         #expect(RussianCopy.photosTotal(count: 3, bytes: 1_200_000) == "3 фото, 1,2\u{A0}МБ")
     }
+
+    @Test func attachmentsNotPlacedText() {
+        #expect(RussianCopy.attachmentsNotPlaced(at: URL(filePath: "/A/Фото/_спутники/1"))
+            == "Спутники AAE/XMP не разложены рядом с копиями (журнал не прочитан) — они в /A/Фото/_спутники/1")
+    }
+
+    @Test func interruptedOperationMentionsUnplacedAttachments() {
+        let e = PhotoOperationInterrupted(underlying: DeviceError.disconnected, unplacedAttachments: URL(filePath: "/A/x"))
+        #expect(RussianCopy.operationError(e)
+            == "iPhone отключён\nСпутники AAE/XMP не разложены рядом с копиями (журнал не прочитан) — они в /A/x")
+    }
 }

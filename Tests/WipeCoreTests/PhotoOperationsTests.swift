@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import WipeCore
 
@@ -14,7 +15,8 @@ private struct PhotoEnv {
     /// `dcim`: содержимое в DCIM по пути (по умолчанию — то же, что у фото, по его `dcimPath`).
     init(
         _ photos: [(PhotoItem, String)], attachments: [PhotoKey: [String: String]] = [:],
-        dcimOverride: [String: String] = [:], deletionMode: DeletionMode = .recentlyDeleted
+        dcimOverride: [String: String] = [:], deletionMode: DeletionMode = .recentlyDeleted,
+        readEntries: (@Sendable (JournalStore) throws -> [JournalEntry])? = nil
     ) {
         source = FakePhotoSource(items: photos, attachments: attachments, deletionMode: deletionMode)
         var dcim: [String: Data] = [:]
@@ -22,7 +24,10 @@ private struct PhotoEnv {
         for (p, text) in dcimOverride { dcim[p] = Data(text.utf8) }
         media = FakeRemoteFS(files: dcim)
         catalog = photos.map(\.0)
-        ops = PhotoOperations(source: source, media: media, journal: journal)
+        let journal = journal
+        ops = PhotoOperations(
+            source: source, media: media, journal: journal,
+            readEntries: readEntries.map { read in { @Sendable in try read(journal) } })
     }
 
     func archived(_ item: PhotoItem) -> URL { ArchiveLayout.photoURL(root: root, name: item.key.name, created: item.key.created) }
@@ -44,6 +49,7 @@ private struct PhotoEnv {
 
     var hiddenLeftovers: Bool {
         FileManager.default.fileExists(atPath: root.appending(path: ".wipewipe-tmp").path)
+            || FileManager.default.fileExists(atPath: root.appending(path: ".wipewipe-attachments").path)
     }
 }
 
@@ -210,10 +216,76 @@ struct PhotoOperationsTests {
         let entry = try env.journal.insert(.fixture(
             identifier: item.identifier, copyPath: env.root.appending(path: "gone/IMG_0001.HEIC").path,
             outcome: .exportedOnly, note: "был"))
-        adapter.placeAttachments(journal: env.journal, afterID: 0)
+        let rescued = adapter.placeAttachments(
+            journal: env.journal, afterID: 0, rescueDirectory: env.root.appending(path: "rescue"))
+        #expect(rescued == nil)
         let saved = try #require(try env.journal.all().first { $0.id == entry.id })
         #expect(saved.outcome == .exportedOnly)
         #expect(saved.note?.hasPrefix("был; спутники не перенесены: ") == true)
         #expect(!FileManager.default.fileExists(atPath: stash.path))
+    }
+
+    // MARK: - Review r1
+
+    @Test func deleteWithCopyPlacesAttachmentNextToCopy() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
+        let r = try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(r.deleted == [p.0.key.description])
+        #expect(r.unplacedAttachments == nil)
+        let main = env.archived(p.0)
+        #expect(env.text(main) == "MAIN")
+        #expect(env.text(main.deletingLastPathComponent().appending(path: "IMG_0001.AAE")) == "EDIT")
+        #expect(env.source.remaining.isEmpty)
+        #expect(!env.hiddenLeftovers)
+    }
+
+    @Test func journalReadFailureKeepsAttachmentsAndReportsWhere() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let calls = Mutex(0)
+        // Первое чтение (до конвейера) проходит, второе (раскладка спутников) — сбой.
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]], readEntries: { journal in
+            let n = calls.withLock { $0 += 1; return $0 }
+            if n > 1 { throw DeviceError.service("журнал не читается") }
+            return try journal.all()
+        })
+        let r = try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(r.deleted == [p.0.key.description])
+        let rescued = try #require(r.unplacedAttachments)
+        #expect(rescued.path.contains("/Фото/_спутники/"))
+        let files = try FileManager.default.subpathsOfDirectory(atPath: rescued.path)
+        let aae = try #require(files.first { $0.hasSuffix("IMG_0001.AAE") })
+        #expect(env.text(rescued.appending(path: aae)) == "EDIT")
+    }
+
+    @Test func adapterKeepsStashInPlaceWhenRescueFails() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
+        let stash = env.root.appending(path: "stash")
+        let adapter = PhotoDeleteAdapter(
+            source: env.source, media: env.media, itemsByID: [p.0.key.description: p.0], stashDirectory: stash)
+        let tmp = env.root.appending(path: "tmp/x.HEIC")
+        try FileManager.default.createDirectory(at: tmp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await adapter.operations.download(deletable(p.0, archiveRoot: env.root), tmp)
+        // Папку спасения создать нельзя: на её месте — обычный файл.
+        let blocked = env.root.appending(path: "blocked")
+        try Data("x".utf8).write(to: blocked)
+        let rescued = adapter.placeAttachments(
+            journal: env.journal, afterID: 0, rescueDirectory: blocked.appending(path: "r"),
+            readEntries: { throw DeviceError.service("журнал не читается") })
+        #expect(rescued == stash)
+        let files = try FileManager.default.subpathsOfDirectory(atPath: stash.path)
+        #expect(files.contains { $0.hasSuffix("IMG_0001.AAE") })
+    }
+
+    @Test func stashFailureFailsItemAndKeepsItOnPhone() async throws {
+        let a = photo("IMG_0001.HEIC", "AAA"), b = photo("IMG_0002.HEIC", "BBB")
+        let env = PhotoEnv([a, b], attachments: [a.0.key: ["IMG_0001.AAE": "EDIT"]])
+        // Тайник создать нельзя: на месте `.wipewipe-attachments` — обычный файл.
+        try Data("x".utf8).write(to: env.root.appending(path: ".wipewipe-attachments"))
+        let r = try await env.ops.delete([a.0, b.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(r.failed == [a.0.key.description])
+        #expect(r.deleted == [b.0.key.description])
+        #expect(env.source.remaining == ["IMG_0001.HEIC"])
     }
 }

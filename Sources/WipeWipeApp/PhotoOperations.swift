@@ -26,7 +26,8 @@ extension AppModel {
             return
         }
         runPhotoOperation(title: "Выгрузка", reloadAfter: false) { ops, catalog in
-            RussianCopy.exportSummary(try await ops.export(selection, catalog: catalog, archiveRoot: root))
+            let r = try await ops.export(selection, catalog: catalog, archiveRoot: root)
+            return Self.summary(RussianCopy.exportSummary(r.pipeline), r)
         }
     }
 
@@ -35,9 +36,14 @@ extension AppModel {
     func deletePhotos(_ selection: [PhotoItem], keepCopy: Bool) {
         let root = settings.archiveRoot
         runPhotoOperation(title: "Удаление", reloadAfter: true) { ops, catalog in
-            RussianCopy.deleteSummary(
-                try await ops.delete(selection, catalog: catalog, keepCopy: keepCopy, archiveRoot: root))
+            let r = try await ops.delete(selection, catalog: catalog, keepCopy: keepCopy, archiveRoot: root)
+            return Self.summary(RussianCopy.deleteSummary(r.pipeline), r)
         }
+    }
+
+    /// Сводка + где лежат неразложенные спутники, если журнал не прочитался.
+    private static func summary(_ text: String, _ r: PhotoOperationReport) -> String {
+        r.unplacedAttachments.map { "\(text)\n\(RussianCopy.attachmentsNotPlaced(at: $0))" } ?? text
     }
 
     func cancelPhotoOperation() {

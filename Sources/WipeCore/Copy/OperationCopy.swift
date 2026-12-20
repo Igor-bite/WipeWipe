@@ -31,6 +31,8 @@ extension RussianCopy {
             "Фото нет в текущем каталоге: \(name)"
         case PhotoOperationError.noDCIMPath(let name):
             "Файл не найден в DCIM: \(name)"
+        case let e as PhotoOperationInterrupted:
+            "\(operationError(e.underlying))\n\(attachmentsNotPlaced(at: e.unplacedAttachments))"
         case is CancellationError:
             "Операция отменена"
         case let e as DeviceError:
@@ -56,6 +58,10 @@ extension RussianCopy {
     /// Почему нельзя подтвердить удаление: с копией нужна папка архива.
     public static func confirmDisabledReason(keepCopy: Bool, archiveRoot: URL?) -> String? {
         keepCopy && archiveRoot == nil ? chooseArchiveFolder : nil
+    }
+
+    public static func attachmentsNotPlaced(at url: URL) -> String {
+        "Спутники AAE/XMP не разложены рядом с копиями (журнал не прочитан) — они в \(url.path)"
     }
 
     /// «N фото, X»

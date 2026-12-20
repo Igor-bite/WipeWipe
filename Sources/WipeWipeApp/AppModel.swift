@@ -50,6 +50,8 @@ final class AppModel {
     /// Превью сетки: кэш в памяти + не больше 4 запросов к iPhone одновременно.
     @ObservationIgnored let thumbnails = ThumbnailLoader()
     @ObservationIgnored var photoTask: Task<Void, Never>?
+    @ObservationIgnored private var photosLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var photosReloadRequested = false
     @ObservationIgnored private(set) var photoBackends: [String: PhotoBackend] = [:]
     @ObservationIgnored private var pendingSources: Set<String> = []
     @ObservationIgnored private var storageTask: Task<Void, Never>?
@@ -178,11 +180,29 @@ final class AppModel {
         return photoBackends[info.udid]
     }
 
-    /// Перечитывает каталог; `photoBytes` — сумма размеров.
+    /// Перечитывает каталог; `photoBytes` — сумма размеров. Если загрузка уже идёт, после неё будет
+    /// ещё одна (её данные могли устареть, например, после удаления); возврат — когда обе закончатся.
     func loadPhotos() async {
-        guard let udid = deviceInfo?.udid, let backend = currentPhotoBackend, !photosLoading else { return }
-        photosLoading = true
-        defer { photosLoading = false }
+        if let running = photosLoadTask {
+            photosReloadRequested = true
+            await running.value
+            return
+        }
+        let task = Task {
+            photosLoading = true
+            repeat {
+                photosReloadRequested = false
+                await loadPhotosOnce()
+            } while photosReloadRequested
+            photosLoading = false
+            photosLoadTask = nil
+        }
+        photosLoadTask = task
+        await task.value
+    }
+
+    private func loadPhotosOnce() async {
+        guard let udid = deviceInfo?.udid, let backend = currentPhotoBackend else { return }
         thumbnails.forgetFailures()
         do {
             let items = try await backend.source.catalog()
