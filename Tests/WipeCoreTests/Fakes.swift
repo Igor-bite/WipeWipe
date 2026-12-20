@@ -10,7 +10,13 @@ final class FakeBridge: DeviceBridging, @unchecked Sendable {
     var infoError: DeviceError?
     /// Ответы info() по UDID (для нескольких устройств); иначе infoResult.
     var infos: [String: DeviceInfo] = [:]
-    private(set) var pairingCalls: [String] = []
+    /// Ошибки info() по UDID (приоритетнее infos/infoResult).
+    var infoErrors: [String: DeviceError] = [:]
+    private let callLock = NSLock()
+    private var _pairingCalls: [String] = []
+    private var _listCalls = 0
+    var pairingCalls: [String] { callLock.withLock { _pairingCalls } }
+    var listCalls: Int { callLock.withLock { _listCalls } }
 
     init() {}
     init(udids: [String], info: DeviceInfo) {
@@ -18,14 +24,18 @@ final class FakeBridge: DeviceBridging, @unchecked Sendable {
         self.infoResult = .success(info)
     }
 
-    func listUDIDs() async throws -> [String] { udids }
+    func listUDIDs() async throws -> [String] {
+        callLock.withLock { _listCalls += 1 }
+        return udids
+    }
     func info(udid: String) async throws -> DeviceInfo {
+        if let e = infoErrors[udid] { throw e }
         if let infoError { throw infoError }
         if let i = infos[udid] { return i }
         return try infoResult.get()
     }
     func requestPairing(udid: String) async throws {
-        pairingCalls.append(udid)
+        callLock.withLock { _pairingCalls.append(udid) }
         try pairingResult.get()
     }
     func storage(udid: String) async throws -> StorageInfo { try storageResult.get() }

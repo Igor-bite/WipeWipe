@@ -57,4 +57,57 @@ private let info = DeviceInfo(udid: "U", name: "iPhone", productType: "iPhone16,
         #expect(s.selectedUDID == nil)
         #expect(s.state == .ready(info, photosAvailable: false))
     }
+
+    @MainActor @Test func chooseKeepsDevicesWhoseInfoFails() async {
+        let other = DeviceInfo(udid: "V", name: "iPad", productType: "iPad1,1", iosVersion: "26.0")
+        let fake = FakeBridge(udids: ["U", "V"], info: info)
+        fake.infos = ["V": other]
+        fake.infoErrors = ["U": .locked]
+        let s = DeviceSession(bridge: fake, cameraStatus: { _ in .absent })
+        await s.refreshNow()
+        let placeholder = DeviceInfo(udid: "U", name: "U", productType: "", iosVersion: "")
+        #expect(s.state == .choose([placeholder, other]))
+        s.selectedUDID = "U"; await s.refreshNow()
+        #expect(s.state == .locked)
+    }
+
+    @MainActor @Test func failedPairingRequestIsRetriedAndSurfaced() async {
+        let fake = FakeBridge(udids: ["U"], info: info)
+        fake.infoError = .notTrusted
+        fake.pairingResult = .failure(.service("usb"))
+        let s = DeviceSession(bridge: fake, cameraStatus: { _ in .ready })
+        await s.refreshNow()
+        #expect(s.state == .failed("usb"))
+        await s.refreshNow()
+        #expect(fake.pairingCalls == ["U", "U"])
+        fake.pairingResult = .success(())
+        await s.refreshNow()
+        #expect(s.state == .notTrusted)
+        await s.refreshNow()
+        #expect(fake.pairingCalls == ["U", "U", "U"])
+    }
+
+    @MainActor @Test func startIsIdempotentAndStopCancels() async {
+        let fake = FakeBridge(udids: ["U"], info: info)
+        let s = DeviceSession(bridge: fake, cameraStatus: { _ in .ready }, pollInterval: .seconds(3600))
+        s.start(); s.start()
+        for _ in 0..<1000 where fake.listCalls < 1 { await Task.yield() }
+        for _ in 0..<50 { await Task.yield() }
+        #expect(fake.listCalls == 1)
+        s.stop()
+        for _ in 0..<50 { await Task.yield() }
+        s.start()  // после stop снова запускается
+        for _ in 0..<1000 where fake.listCalls < 2 { await Task.yield() }
+        #expect(fake.listCalls == 2)
+        s.stop()
+    }
+
+    @MainActor @Test func pollFinishingAfterStopDoesNotWriteState() async {
+        let fake = FakeBridge(udids: ["U"], info: info)
+        let s = DeviceSession(bridge: fake, cameraStatus: { _ in .ready }, pollInterval: .seconds(3600))
+        s.start()
+        s.stop()  // отмена до завершения первого опроса
+        for _ in 0..<100 { await Task.yield() }
+        #expect(s.state == .noDevice)
+    }
 }

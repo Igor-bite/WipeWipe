@@ -39,6 +39,7 @@ public final class DeviceSession {
 
     public func refreshNow() async {
         let (status, camera) = await poll()
+        guard !Task.isCancelled else { return }  // опрос, завершившийся после stop()
         state = combine(bridge: status, camera: camera)
     }
 
@@ -57,7 +58,14 @@ public final class DeviceSession {
             target = udids[0]
         } else {
             var infos: [DeviceInfo] = []
-            for u in udids { if let i = try? await bridge.info(udid: u) { infos.append(i) } }
+            for u in udids {
+                if let i = try? await bridge.info(udid: u) {
+                    infos.append(i)
+                } else {
+                    // Недоступное сейчас устройство остаётся выбираемым.
+                    infos.append(DeviceInfo(udid: u, name: u, productType: "", iosVersion: ""))
+                }
+            }
             return (.multiple(infos), .absent)
         }
 
@@ -68,7 +76,11 @@ public final class DeviceSession {
         } catch {
             let e = asDeviceError(error)
             if e == .notTrusted, pairingRequested.insert(target).inserted {
-                try? await bridge.requestPairing(udid: target)
+                do { try await bridge.requestPairing(udid: target) } catch {
+                    pairingRequested.remove(target)  // повторить на следующем опросе
+                    let pe = asDeviceError(error)
+                    if pe != .notTrusted && pe != .pairingPending { return (.error(pe), .absent) }
+                }
             }
             return (.error(e), .absent)
         }
