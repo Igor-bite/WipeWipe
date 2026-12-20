@@ -178,4 +178,74 @@ struct FindingsTests {
         let again: [FindingGroup] = build(all.reversed(), analysis)
         #expect(first.map(\.id) == again.map(\.id))
     }
+
+    // MARK: similar splitting (R24)
+
+    private func splitKeys(_ names: [String], scores: [String: Float], near: Set<Set<String>>) -> [[String]] {
+        let keys = names.map { PhotoKey.fixture($0) }
+        let groups = FindingsEngine.splitSimilar(
+            keys, score: { scores[$0.name] ?? 0 }, threshold: 0.5
+        ) { a, b in near.contains([a.name, b.name]) ? 0.1 : 0.9 }
+        return groups.map { $0.map(\.name) }
+    }
+
+    @Test func driftingChainIsSplitByDistanceToKeep() {
+        // a~b, b~c, c~d, но a≁c, a≁d; лучший — a.
+        let g = splitKeys(
+            ["a", "b", "c", "d"], scores: ["a": 0.9, "b": 0.5, "c": 0.4, "d": 0.3],
+            near: [["a", "b"], ["b", "c"], ["c", "d"]])
+        #expect(g == [["a", "b"], ["c", "d"]])
+    }
+
+    @Test func tightClusterStaysOneGroup() {
+        let g = splitKeys(
+            ["a", "b", "c"], scores: ["b": 0.9], near: [["a", "b"], ["b", "c"], ["a", "c"]])
+        #expect(g == [["b", "a", "c"]])
+    }
+
+    @Test func splitIsStableForReversedInput() {
+        let near: Set<Set<String>> = [["a", "b"], ["b", "c"], ["c", "d"]]
+        let scores: [String: Float] = ["a": 0.9, "b": 0.5, "c": 0.4, "d": 0.3]
+        #expect(
+            splitKeys(["a", "b", "c", "d"], scores: scores, near: near)
+                == splitKeys(["d", "c", "b", "a"], scores: scores, near: near))
+    }
+
+    @Test func driftingBurstEndToEnd() {
+        // Реальные featureprint'ы идентичны → один кластер; проверяем, что engine даёт одну группу с keep.
+        let (photos, analysis) = Scenario.similarPair(scores: ["a": 0.2, "b": 0.8])
+        let g = build(photos, analysis).filter { $0.kind == .similar }
+        #expect(g.count == 1)
+    }
+
+    // MARK: folded minors
+
+    @Test func duplicatesExcludeVideos() {
+        let a = PhotoItem.fixture(name: "a.MOV", size: 500, uti: "com.apple.quicktime-movie", kind: .video)
+        let b = PhotoItem.fixture(name: "b.MOV", size: 500, uti: "com.apple.quicktime-movie", kind: .video)
+        let analysis = [a.key: PhotoAnalysis.fixture(dHash: 5), b.key: .fixture(dHash: 5)]
+        #expect(!build([a, b], analysis).contains { $0.kind == .duplicates })
+    }
+
+    @Test func blurryExcludesUtility() {
+        let u = PhotoItem.fixture(name: "u")
+        let analysis = [u.key: PhotoAnalysis.fixture(dHash: 1, blurVariance: 10, isUtility: true)]
+        #expect(!build([u], analysis).contains { $0.kind == .blurry })
+    }
+
+    @Test func utilityExcludesVideos() {
+        let v = PhotoItem.fixture(name: "v.MOV", uti: "com.apple.quicktime-movie", kind: .video)
+        let lv = PhotoItem.fixture(name: "l.MOV", uti: "com.apple.quicktime-movie", group: "G", kind: .livePhoto)
+        let analysis = [v.key: PhotoAnalysis.fixture(dHash: 1, isUtility: true), lv.key: .fixture(dHash: 2, isUtility: true)]
+        #expect(!build([v, lv], analysis).contains { $0.kind == .utility })
+    }
+
+    @Test func screenshotDetectionCoversEveryTableEntry() {
+        #expect(ScreenshotDetector.iPhoneScreenPixels.count == 13)
+        for size in ScreenshotDetector.iPhoneScreenPixels {
+            let (w, h) = (size[0], size[1])
+            #expect(ScreenshotDetector.isScreenshot(.fixture(uti: "public.png", pixelWidth: w, pixelHeight: h)))
+            #expect(ScreenshotDetector.isScreenshot(.fixture(uti: "public.png", pixelWidth: h, pixelHeight: w)))
+        }
+    }
 }

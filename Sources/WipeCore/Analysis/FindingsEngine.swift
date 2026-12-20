@@ -29,6 +29,32 @@ public enum FindingsEngine {
         UTType(uti)?.conforms(to: .movie) ?? uti.hasPrefix("com.apple.quicktime")
     }
 
+    /// Делит компоненту связности жадно по расстоянию до лучшего кадра (без цепочечного дрейфа):
+    /// лучший по `score` (ничья — раньше созданный, затем имя) + все оставшиеся с distance ≤ threshold до него.
+    /// Группа начинается с keep; возвращаются только группы ≥ 2.
+    static func splitSimilar(
+        _ component: [PhotoKey], score: (PhotoKey) -> Float, threshold: Float,
+        distance: (PhotoKey, PhotoKey) -> Float?
+    ) -> [[PhotoKey]] {
+        var remaining = component.sorted {
+            let l = score($0), r = score($1)
+            if l != r { return l > r }
+            return $0.created != $1.created ? $0.created < $1.created : $0.name < $1.name
+        }
+        var result: [[PhotoKey]] = []
+        while let keep = remaining.first {
+            remaining.removeFirst()
+            var group = [keep]
+            var rest: [PhotoKey] = []
+            for m in remaining {
+                if let d = distance(m, keep), d <= threshold { group.append(m) } else { rest.append(m) }
+            }
+            remaining = rest
+            if group.count >= 2 { result.append(group) }
+        }
+        return result
+    }
+
     private static func order(_ a: PhotoItem, _ b: PhotoItem) -> Bool {
         a.key.created != b.key.created ? a.key.created < b.key.created : a.key.name < b.key.name
     }
@@ -36,8 +62,15 @@ public enum FindingsEngine {
     public static func build(
         photos: [PhotoItem], analysis: [PhotoKey: PhotoAnalysis], config: AnalysisConfig
     ) -> [FindingGroup] {
+        var videoByUTI: [String: Bool] = [:]
+        func isVideo(_ p: PhotoItem) -> Bool {
+            if let v = videoByUTI[p.uti] { return v }
+            let v = isVideoUTI(p.uti)
+            videoByUTI[p.uti] = v
+            return v
+        }
         // Видео-часть Live Photo никогда не попадает в находки сама.
-        let visible = photos.filter { !($0.kind == .livePhoto && isVideoUTI($0.uti)) }.sorted(by: order)
+        let visible = photos.filter { !($0.kind == .livePhoto && isVideo($0)) }.sorted(by: order)
         let byKey = Dictionary(visible.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
 
         var groupBytes: [String: Int64] = [:]
@@ -65,7 +98,7 @@ public enum FindingsEngine {
 
         // Дубликаты.
         var dupBuckets: [String: [PhotoItem]] = [:]
-        for p in visible where p.kind != .video && !isVideoUTI(p.uti) {
+        for p in visible where p.kind != .video && !isVideo(p) {
             guard let a = analysis[p.key] else { continue }
             dupBuckets["\(p.key.size)|\(a.dHash)|\(p.kind.rawValue)", default: []].append(p)
         }
@@ -80,32 +113,39 @@ public enum FindingsEngine {
 
         // Похожие: featureprint декодируется один раз на фото.
         var prints: [PhotoKey: VNFeaturePrintObservation] = [:]
-        let stills = visible.filter { $0.kind != .video && !isVideoUTI($0.uti) && !inDuplicates.contains($0.key) }
+        let stills = visible.filter { $0.kind != .video && !isVideo($0) && !inDuplicates.contains($0.key) }
         for p in stills {
             if let a = analysis[p.key], let obs = try? ImagePrimitives.decodeFeaturePrint(a.featurePrint) {
                 prints[p.key] = obs
             }
         }
         let candidates = stills.filter { prints[$0.key] != nil }.map { (key: $0.key, date: $0.key.created) }
-        let similarKeys = SimilarGrouper.groups(
+        let components = SimilarGrouper.groups(
             candidates, window: config.similarTimeWindow, threshold: config.similarDistance
         ) { a, b in
             guard let x = prints[a], let y = prints[b] else { return nil }
             return try? ImagePrimitives.distance(x, y)
         }
-        result.append(
-            similarKeys.compactMap { members in
-                let keep = members.max { l, r in
-                    let sl = analysis[l]?.overallScore ?? 0, sr = analysis[r]?.overallScore ?? 0
-                    if sl != sr { return sl < sr }
-                    return order(byKey[r]!, byKey[l]!)  // при равенстве лучше более ранний
+        var similar: [FindingGroup] = []
+        for component in components {
+            let parts = splitSimilar(
+                component, score: { analysis[$0]?.overallScore ?? 0 }, threshold: config.similarDistance
+            ) { a, b in
+                guard let x = prints[a], let y = prints[b] else { return nil }
+                return try? ImagePrimitives.distance(x, y)
+            }
+            for part in parts {
+                let members = part.sorted {
+                    $0.created != $1.created ? $0.created < $1.created : $0.name < $1.name
                 }
-                return makeGroup(.similar, members: members, keep: keep)
-            })
+                if let g = makeGroup(.similar, members: members, keep: part[0]) { similar.append(g) }
+            }
+        }
+        result.append(similar)
 
         // Размытые.
         let blurry = visible.filter { p in
-            guard p.kind != .video, !isVideoUTI(p.uti), !ScreenshotDetector.isScreenshot(p),
+            guard p.kind != .video, !isVideo(p), !ScreenshotDetector.isScreenshot(p),
                 let a = analysis[p.key], !a.isUtility, min(p.pixelWidth, p.pixelHeight) >= 64,
                 a.blurVariance > 0, a.blurVariance < config.blurVarianceThreshold
             else { return false }
@@ -118,7 +158,10 @@ public enum FindingsEngine {
         result.append([makeGroup(.screenshots, members: shots.map(\.key), keep: nil)].compactMap { $0 })
 
         // Служебные.
-        let utility = visible.filter { analysis[$0.key]?.isUtility == true && !ScreenshotDetector.isScreenshot($0) }
+        let utility = visible.filter {
+            $0.kind != .video && !isVideo($0) && analysis[$0.key]?.isUtility == true
+                && !ScreenshotDetector.isScreenshot($0)
+        }
         result.append([makeGroup(.utility, members: utility.map(\.key), keep: nil)].compactMap { $0 })
 
         // Большие видео.
