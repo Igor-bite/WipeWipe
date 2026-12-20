@@ -71,6 +71,7 @@ extension AppModel {
                 await loadAppFiles(bundleID, force: true)
                 await loadApps()
             }.value
+            await refreshJournal()
             appOperation = nil
             appTask = nil
             appOperationResult = AppOperationResult(title: title, message: message)

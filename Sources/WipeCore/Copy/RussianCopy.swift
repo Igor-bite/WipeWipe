@@ -46,5 +46,6 @@ public enum RussianCopy {
     }
 
     public static let recentlyDeletedHint = "iPhone → Фото → Альбомы → Недавно удалённые → Выбрать → Удалить все"
+    public static let interruptedNote = "прервано: состояние неизвестно, проверьте устройство"
     public static let keepCopy = "Сохранить копию на Mac"
 }

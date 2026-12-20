@@ -128,6 +128,7 @@ public final class JournalStore: Sendable {
         }
     }
 
+    /// Каждая пара (kind, identifier) считается один раз по своей последней записи (дата, затем id).
     public func totals() throws -> JournalTotals {
         try queue.read { db in
             let sums = try Row.fetchOne(
@@ -136,9 +137,23 @@ public final class JournalStore: Sendable {
                     SELECT
                       COALESCE(SUM(CASE WHEN outcome = 'freed' THEN bytes END), 0) AS freed,
                       COALESCE(SUM(CASE WHEN outcome = 'pendingRecentlyDeleted' THEN bytes END), 0) AS pending
-                    FROM journal
+                    FROM journal j
+                    WHERE NOT EXISTS (
+                      SELECT 1 FROM journal n
+                      WHERE n.kind = j.kind AND n.identifier = j.identifier
+                        AND (n.date > j.date OR (n.date = j.date AND n.id > j.id))
+                    )
                     """)
             return JournalTotals(freed: sums?["freed"] ?? 0, pending: sums?["pending"] ?? 0)
+        }
+    }
+
+    /// Запуск приложения: записи, оставшиеся в `.deleting` (процесс прервался), становятся `.failed`. Возвращает их число.
+    public func reconcileInterrupted(note: String) throws -> Int {
+        try queue.write { db in
+            try db.execute(
+                sql: "UPDATE journal SET outcome = 'failed', note = ? WHERE outcome = 'deleting'", arguments: [note])
+            return db.changesCount
         }
     }
 

@@ -54,6 +54,9 @@ final class AppModel {
     var appBytes: Int64?
     var storageError: String?
     var selection: SidebarItem? = .overview
+    /// Итоги журнала и записи; nil/пусто, пока не прочитаны (или журнала нет). Читаются вне главного актора.
+    var journalTotals: JournalTotals?
+    var journalEntries: [JournalEntry] = []
 
     /// Каталог фото текущего iPhone (`photosUDID`); пусто, пока не загружен.
     var photos: [PhotoItem] = []
@@ -154,6 +157,7 @@ final class AppModel {
     func start() {
         guard !started else { return }
         started = true
+        reconcileJournalAtLaunch()
         session.start()
         // Реакция на смену состояния: опрос идёт в DeviceSession, поэтому следим наблюдением.
         observeState()
@@ -196,6 +200,37 @@ final class AppModel {
             analyzedUDID = nil
             analysis.reset()
             basket.reset()
+        }
+    }
+
+    /// При запуске: прерванные удаления → «ошибка», ожидающие очистки старше 30 дней → «освобождено» (iOS сам
+    /// чистит альбом); затем читает журнал.
+    private func reconcileJournalAtLaunch() {
+        guard let journal else { return }
+        Task {
+            await Task.detached {
+                _ = try? journal.reconcileInterrupted(note: RussianCopy.interruptedNote)
+                try? journal.markPendingFreed(olderThan: Date().addingTimeInterval(-30 * 24 * 3600))
+            }.value
+            await refreshJournal()
+        }
+    }
+
+    /// Перечитывает журнал вне главного актора; вызывается после каждой операции.
+    func refreshJournal() async {
+        guard let journal else { return }
+        let result = await Task.detached { (try? journal.totals(), try? journal.all()) }.value
+        if let totals = result.0 { journalTotals = totals }
+        if let entries = result.1 { journalEntries = entries }
+    }
+
+    /// «Я очистил альбом»: все ожидающие записи становятся освобождёнными.
+    func markRecentlyDeletedCleared() {
+        guard let journal else { return }
+        Task {
+            await Task.detached { try? journal.markPendingFreed(olderThan: nil) }.value
+            await refreshJournal()
+            await refreshStorage()
         }
     }
 

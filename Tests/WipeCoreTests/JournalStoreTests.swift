@@ -5,7 +5,7 @@ import Testing
 struct JournalStoreTests {
     @Test func journalTotalsAndPending() throws {
         let j = try JournalStore.inMemory()
-        _ = try j.insert(.fixture(bytes: 100, outcome: .freed)); _ = try j.insert(.fixture(bytes: 40, outcome: .pendingRecentlyDeleted))
+        _ = try j.insert(.fixture(identifier: "a", bytes: 100, outcome: .freed)); _ = try j.insert(.fixture(identifier: "b", bytes: 40, outcome: .pendingRecentlyDeleted))
         #expect(try j.totals() == JournalTotals(freed: 100, pending: 40))
         try j.markPendingFreed(olderThan: nil); #expect(try j.totals() == JournalTotals(freed: 140, pending: 0))
         try j.recordArchived(sha256: "ab", path: "/x"); #expect(try j.archivedPath(sha256: "ab") == "/x")
@@ -42,8 +42,8 @@ struct JournalStoreTests {
     @Test func markPendingFreedOlderThan() throws {
         let j = try JournalStore.inMemory()
         let t = Date(timeIntervalSince1970: 1_700_000_000)
-        _ = try j.insert(.fixture(bytes: 10, date: t, outcome: .pendingRecentlyDeleted))
-        _ = try j.insert(.fixture(bytes: 20, date: t.addingTimeInterval(100), outcome: .pendingRecentlyDeleted))
+        _ = try j.insert(.fixture(identifier: "a", bytes: 10, date: t, outcome: .pendingRecentlyDeleted))
+        _ = try j.insert(.fixture(identifier: "b", bytes: 20, date: t.addingTimeInterval(100), outcome: .pendingRecentlyDeleted))
         try j.markPendingFreed(olderThan: t.addingTimeInterval(50))
         #expect(try j.totals() == JournalTotals(freed: 10, pending: 20))
     }
@@ -58,5 +58,46 @@ struct JournalStoreTests {
         let again = try JournalStore(url: url)
         #expect(try again.totals() == JournalTotals(freed: 5, pending: 0))
         #expect(try again.archivedPath(sha256: "k") == "/p")
+    }
+}
+
+struct JournalReconcileTests {
+    @Test func reconcileInterruptedMarksDeletingAsFailed() throws {
+        let j = try JournalStore.inMemory()
+        _ = try j.insert(.fixture(identifier: "a", outcome: .deleting))
+        _ = try j.insert(.fixture(identifier: "b", outcome: .deleting))
+        _ = try j.insert(.fixture(identifier: "c", outcome: .freed))
+        let n = try j.reconcileInterrupted(note: "прервано")
+        #expect(n == 2)
+        let all = try j.all()
+        #expect(all.filter { $0.outcome == .failed }.count == 2)
+        #expect(all.filter { $0.outcome == .failed }.allSatisfy { $0.note == "прервано" })
+        #expect(all.first { $0.identifier == "c" }?.outcome == .freed)
+        #expect(try j.reconcileInterrupted(note: "прервано") == 0)
+    }
+
+    @Test func totalsCountsLatestRowPerIdentifierOnce() throws {
+        let j = try JournalStore.inMemory()
+        let t = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t, outcome: .pendingRecentlyDeleted))
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t.addingTimeInterval(5), outcome: .pendingRecentlyDeleted))
+        #expect(try j.totals() == JournalTotals(freed: 0, pending: 40))
+    }
+
+    @Test func totalsPendingThenFreedCountsAsFreedOnly() throws {
+        let j = try JournalStore.inMemory()
+        let t = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t, outcome: .pendingRecentlyDeleted))
+        _ = try j.insert(.fixture(identifier: "x", bytes: 40, date: t.addingTimeInterval(5), outcome: .freed))
+        #expect(try j.totals() == JournalTotals(freed: 40, pending: 0))
+    }
+
+    @Test func totalsKeyIncludesKindAndTieBreaksById() throws {
+        let j = try JournalStore.inMemory()
+        _ = try j.insert(.fixture(kind: .photo, identifier: "x", bytes: 10, outcome: .freed))
+        _ = try j.insert(.fixture(kind: .app, identifier: "x", bytes: 5, outcome: .freed))
+        _ = try j.insert(.fixture(kind: .photo, identifier: "y", bytes: 7, outcome: .failed))
+        _ = try j.insert(.fixture(kind: .photo, identifier: "y", bytes: 7, outcome: .freed))
+        #expect(try j.totals() == JournalTotals(freed: 22, pending: 0))
     }
 }

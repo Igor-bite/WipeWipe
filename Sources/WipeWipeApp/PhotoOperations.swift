@@ -71,6 +71,7 @@ extension AppModel {
                 message = RussianCopy.operationError(error)
             }
             if reloadAfter { await loadPhotos() }
+            await refreshJournal()
             photoOperation = nil
             photoTask = nil
             photoOperationResult = PhotoOperationResult(title: title, message: message)
