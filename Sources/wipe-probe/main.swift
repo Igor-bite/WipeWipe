@@ -87,7 +87,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
     print("Максимальная длинная сторона превью при запросе 1024 px: \(maxSide) px (ошибок: \(thumbFailures))")
 }
 
-/// Удаляет ОДИН файл, имя которого точно ввёл человек, после явного «yes».
+/// Удаляет файл, имя которого точно ввёл человек (с парой Live Photo и спутниками AAE/XMP), после явного «yes».
 @MainActor func deleteTest(name: String, udid: String, media: any ReadOnlyRemoteFileSystem) async throws {
     let source = ImageCapturePhotoSource(udid: udid, media: media, deletionMode: DeviceFindings.photoDeletionMode)
     let items = try await loadCatalog(source)
@@ -96,12 +96,15 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
         print(matches.isEmpty ? "нет файла с именем «\(name)»" : "имя неоднозначно: \(matches.count) файлов «\(name)»")
         exit(1)
     }
-    print("Будет удалён 1 файл с iPhone через ImageCaptureCore:")
-    print("  \(item.key.name)  \(fmt(item.key.size))  создан \(item.key.created)  \(item.uti)  dcimPath=\(item.dcimPath ?? "—")")
-    let partners = expandGroups([item], in: items).filter { $0.key != item.key }
-    if !partners.isEmpty {
-        print("Внимание: файл в группе с \(partners.map(\.key.name)); они НЕ удаляются.")
+    // Источник удаляет группы целиком — показываем всё, что реально будет удалено.
+    let targets = try source.expandedTargets([item])
+    let attachments = targets.flatMap { source.diagnostics(for: $0)?.attachments ?? [] }
+    print("Будет удалено с iPhone через ImageCaptureCore файлов: \(targets.count + attachments.count)")
+    for t in targets {
+        print("  \(t.key.name)  \(fmt(t.key.size))  создан \(t.key.created)  \(t.uti)  \(t.kind.rawValue)  dcimPath=\(t.dcimPath ?? "—")")
+        for a in source.diagnostics(for: t)?.attachments ?? [] { print("    + спутник \(a)") }
     }
+    if targets.count > 1 { print("Внимание: файл в группе (Live Photo) — удаляется вся группа.") }
     print("Введите yes, чтобы удалить: ", terminator: "")
     fflush(stdout)
     guard readLine() == "yes" else {
@@ -109,11 +112,9 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
         exit(1)
     }
     let deleted = try await source.delete([item])
-    guard deleted.contains(item.key) else {
-        print("не удалён: \(item.key.name)")
-        exit(1)
-    }
-    print("удалён: \(item.key.name). Проверьте на iPhone альбом «Недавно удалённые» и запишите итог в docs/device-findings.md.")
+    for t in targets { print("\(deleted.contains(t.key) ? "удалён" : "НЕ удалён"): \(t.key.name)") }
+    guard deleted.contains(item.key) else { exit(1) }
+    print("Проверьте на iPhone альбом «Недавно удалённые» и запишите итог в docs/device-findings.md.")
 }
 
 let args = Array(CommandLine.arguments.dropFirst())

@@ -49,3 +49,71 @@ func assignKinds(_ parts: [(uti: String, groupID: String?)]) -> [PhotoKind] {
         return isVideoUTI(p.uti) ? .video : .photo
     }
 }
+
+/// Файл каталога ImageCaptureCore в виде простых значений; `F` — ссылка на исходный объект.
+struct CatalogInput<F> {
+    let file: F
+    let key: PhotoKey
+    let uti: String
+    let groupUUID: String?
+    /// `sidecarFiles` (их собственные `sidecars` не используются).
+    let sidecars: [CatalogInput<F>]
+}
+
+struct CatalogPart<F> {
+    let file: F
+    let key: PhotoKey
+    let uti: String
+    let groupID: String?
+    let kind: PhotoKind
+    /// Не-медиа спутники (AAE/XMP), которых нет в списке: выгружаются и удаляются с файлом.
+    let attachments: [F]
+}
+
+/// Собирает элементы каталога из `mediaFiles`:
+/// - основной файл и его фото/видео-спутники (например, MOV Live Photo) получают общий groupID —
+///   независимо от того, есть ли спутник в списке: `groupUUID` основного, иначе спутника,
+///   иначе синтетический `sidecar:<ключ основного>`;
+/// - спутник, которого нет в списке, становится элементом сразу после основного;
+/// - не-медиа спутники прикрепляются к основному;
+/// - повтор ключа отбрасывается (первый побеждает).
+func assembleCatalog<F>(_ files: [CatalogInput<F>]) -> [CatalogPart<F>] {
+    let listed = Set(files.map(\.key))
+    var groupOf: [PhotoKey: String] = [:]
+    for f in files {
+        let media = f.sidecars.filter { isMediaUTI($0.uti) }
+        guard !media.isEmpty else { continue }
+        let g = groupOf[f.key] ?? f.groupUUID ?? media.lazy.compactMap(\.groupUUID).first ?? "sidecar:\(f.key)"
+        groupOf[f.key] = g
+        for s in media where groupOf[s.key] == nil { groupOf[s.key] = g }
+    }
+    var seen = Set<PhotoKey>()
+    var staged: [(input: CatalogInput<F>, group: String?, attachments: [F])] = []
+    for f in files {
+        guard seen.insert(f.key).inserted else { continue }
+        let attachments = f.sidecars.filter { !isMediaUTI($0.uti) && !listed.contains($0.key) }.map(\.file)
+        staged.append((f, groupOf[f.key] ?? f.groupUUID, attachments))
+        for s in f.sidecars where isMediaUTI(s.uti) && !listed.contains(s.key) && seen.insert(s.key).inserted {
+            staged.append((s, groupOf[s.key] ?? s.groupUUID, []))
+        }
+    }
+    let kinds = assignKinds(staged.map { (uti: $0.input.uti, groupID: $0.group) })
+    return zip(staged, kinds).map { s, kind in
+        CatalogPart(
+            file: s.input.file, key: s.input.key, uti: s.input.uti, groupID: s.group, kind: kind,
+            attachments: s.attachments)
+    }
+}
+
+/// Цели выгрузки/удаления: все элементы должны быть из текущего каталога; выбор расширяется до целых групп
+/// (Live Photo никогда не разрывается). Группы берутся из каталога, а не из переданных копий.
+func expandTargets(_ items: [PhotoItem], catalog: [PhotoItem]) throws -> [PhotoItem] {
+    let byKey = Dictionary(catalog.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    let current = try items.map { item in
+        guard let c = byKey[item.key] else {
+            throw DeviceError.service("фото не из текущего каталога: \(item.key.name)")
+        }
+        return c
+    }
+    return expandGroups(current, in: catalog)
+}

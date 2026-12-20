@@ -31,31 +31,38 @@ public struct ICCFileDiagnostics: Sendable {
 
 /// Фото iPhone через ImageCaptureCore. Колбэки ImageCaptureCore приходят через главный run loop,
 /// поэтому класс живёт на главном акторе; процесс должен крутить главный run loop.
+///
+/// `download` и `delete` всегда работают с целыми группами текущего каталога (Live Photo не разрывается).
 @MainActor
 public final class ImageCapturePhotoSource: PhotoSource {
     public nonisolated let deletionMode: DeletionMode
     private let udid: String
     private let media: any ReadOnlyRemoteFileSystem
-    /// Ожидание камеры и открытия сессии; для каталога — максимум без прогресса.
+    /// Ожидание камеры, сессии и превью; для каталога, загрузки и удаления — максимум без прогресса.
     static let timeout: Duration = .seconds(30)
+    /// Загрузка/удаление без `Progress`: сколько периодов `timeout` ждать (10 мин).
+    static let periodsWithoutProgress = 20
 
     private let browser = ICDeviceBrowser()
     private let relay = EventRelay()
     private var camera: ICCameraDevice?
     private var catalogComplete = false
     private var readyTask: Task<Void, any Error>?
-    private var deviceSignal: Signal?
-    private var sessionSignal: Signal?
-    private var catalogSignal: Signal?
+    private var deviceSignal: Signal<Void>?
+    private var sessionSignal: Signal<Void>?
+    private var catalogSignal: Signal<Void>?
     private var lastCatalogProgress: (percent: Int, count: Int)?
+    /// Текущие запросы к файлам (превью, загрузка, удаление): при отключении завершаются ошибкой.
+    private var pendingOps: [ObjectIdentifier: @MainActor (DeviceError) -> Void] = [:]
 
     private struct Entry {
         let file: ICCameraFile
-        /// Не-медиа спутники (AAE/XMP), которых нет в `mediaFiles`.
         let attachments: [ICCameraFile]
         let item: PhotoItem
     }
     private var entries: [PhotoKey: Entry] = [:]
+    /// Текущий каталог в исходном порядке (для расширения выбора до групп).
+    private var catalogItems: [PhotoItem] = []
 
     public private(set) var browsedCameras: [ICCCameraSummary] = []
 
@@ -103,18 +110,28 @@ public final class ImageCapturePhotoSource: PhotoSource {
         }
     }
 
+    /// Выгружает `item` и всю его группу (пара Live Photo) со спутниками AAE/XMP в `directory`;
+    /// возвращает URL самого `item`. Файл с тем же именем и размером, уже лежащий в `directory`,
+    /// не качается повторно (повторный вызов для второй части пары ничего не дублирует);
+    /// содержимое всё равно проверяет сверка копии (размер + SHA-256 через AFC).
     public func download(_ item: PhotoItem, to directory: URL) async throws -> URL {
-        let entry = try entry(for: item)
+        let group = try expandedTargets([item])
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = try await requestDownload(entry.file, to: directory)
-        for attachment in entry.attachments {
-            _ = try await requestDownload(attachment, to: directory)
+        var requested: URL?
+        for member in group {
+            let e = try entry(for: member)
+            let url = try await downloadReusingExisting(e.file, to: directory)
+            for attachment in e.attachments { _ = try await downloadReusingExisting(attachment, to: directory) }
+            if member.key == item.key { requested = url }
         }
-        return url
+        guard let requested else { throw DeviceError.service("фото не из текущего каталога: \(item.key.name)") }
+        return requested
     }
 
+    /// Удаляет `items` вместе с их группами (пара Live Photo) и спутниками AAE/XMP.
+    /// Возвращает ключи всех реально удалённых элементов, включая расширение.
     public func delete(_ items: [PhotoItem]) async throws -> Set<PhotoKey> {
-        let targets = try items.map { try entry(for: $0) }
+        let targets = try expandedTargets(items).map { try entry(for: $0) }
         guard !targets.isEmpty else { return [] }
         guard let cam = camera else { throw DeviceError.disconnected }
         if cam.isAccessRestrictedAppleDevice { throw DeviceError.locked }
@@ -123,13 +140,15 @@ public final class ImageCapturePhotoSource: PhotoSource {
             throw DeviceError.service("камера не поддерживает удаление файлов")
         }
         let files = targets.flatMap { [$0.file] + $0.attachments }
-        let deleted: DeletedFiles = try await withCheckedThrowingContinuation { c in
-            _ = cam.requestDeleteFiles(
+        let deleted: DeletedFiles = try await perform("удаление", watch: .progress) { signal in
+            cam.requestDeleteFiles(
                 files,
                 deleteFailed: { @Sendable _ in },
                 completion: { @Sendable result, error in
                     let ok = DeletedFiles(result[.successful] ?? [])
-                    if ok.isEmpty, let error { c.resume(throwing: mapICCError(error)) } else { c.resume(returning: ok) }
+                    let r: Result<DeletedFiles, any Error> =
+                        ok.isEmpty ? error.map { .failure(mapICCError($0)) } ?? .success(ok) : .success(ok)
+                    Task { @MainActor in signal.finish(r) }
                 })
         }
         var keys = Set<PhotoKey>()
@@ -137,7 +156,13 @@ public final class ImageCapturePhotoSource: PhotoSource {
             keys.insert(t.item.key)
             entries[t.item.key] = nil
         }
+        catalogItems.removeAll { keys.contains($0.key) }
         return keys
+    }
+
+    /// Что реально затронут `download`/`delete`: выбор, расширенный до целых групп текущего каталога.
+    public func expandedTargets(_ items: [PhotoItem]) throws -> [PhotoItem] {
+        try expandTargets(items, catalog: catalogItems)
     }
 
     // MARK: Диагностика для зонда
@@ -165,36 +190,26 @@ public final class ImageCapturePhotoSource: PhotoSource {
     // MARK: Каталог
 
     private func rebuildEntries(files: [ICCameraFile], index: DCIMIndex) -> [PhotoItem] {
-        struct Part { let file: ICCameraFile; let group: String?; let attachments: [ICCameraFile] }
-        let listed = Set(files.map(ObjectIdentifier.init))
-        var parts: [Part] = []
-        for file in files {
-            let sidecars = (file.sidecarFiles ?? []).compactMap { $0 as? ICCameraFile }
-                .filter { !listed.contains(ObjectIdentifier($0)) }
-            let mediaSidecars = sidecars.filter { isMediaUTI($0.uti ?? "") }
-            let attachments = sidecars.filter { !isMediaUTI($0.uti ?? "") }
-            // Медиа-спутник (например, MOV Live Photo, если его нет в mediaFiles) — отдельный элемент той же группы.
-            let group = file.groupUUID ?? (mediaSidecars.isEmpty ? nil : "sidecar:\(Self.key(of: file))")
-            parts.append(Part(file: file, group: group, attachments: attachments))
-            parts += mediaSidecars.map { Part(file: $0, group: group, attachments: []) }
+        func input(_ f: ICCameraFile, withSidecars: Bool) -> CatalogInput<ICCameraFile>? {
+            guard f.name != nil else { return nil }
+            let sidecars = withSidecars
+                ? (f.sidecarFiles ?? []).compactMap { ($0 as? ICCameraFile).flatMap { input($0, withSidecars: false) } }
+                : []
+            return CatalogInput(
+                file: f, key: Self.key(of: f), uti: f.uti ?? "public.data", groupUUID: f.groupUUID, sidecars: sidecars)
         }
-        let kinds = assignKinds(parts.map { (uti: $0.file.uti ?? "public.data", groupID: $0.group) })
-        var result: [PhotoItem] = []
+        let parts = assembleCatalog(files.compactMap { input($0, withSidecars: true) })
         entries = [:]
-        for (part, kind) in zip(parts, kinds) {
-            guard let name = part.file.name else { continue }
-            let key = Self.key(of: part.file)
-            guard entries[key] == nil else { continue }  // повтор того же файла
-            let uti = part.file.uti ?? "public.data"
+        catalogItems = parts.map { part in
             let item = PhotoItem(
-                key: key, dcimPath: index.path(name: name, size: key.size), uti: uti,
+                key: part.key, dcimPath: index.path(name: part.key.name, size: part.key.size), uti: part.uti,
                 pixelWidth: part.file.width, pixelHeight: part.file.height,
-                durationSeconds: isVideoUTI(uti) ? part.file.duration : nil,
-                groupID: part.group, kind: kind)
-            entries[key] = Entry(file: part.file, attachments: part.attachments, item: item)
-            result.append(item)
+                durationSeconds: isVideoUTI(part.uti) ? part.file.duration : nil,
+                groupID: part.groupID, kind: part.kind)
+            entries[part.key] = Entry(file: part.file, attachments: part.attachments, item: item)
+            return item
         }
-        return result
+        return catalogItems
     }
 
     private static func key(of file: ICCameraFile) -> PhotoKey {
@@ -211,15 +226,42 @@ public final class ImageCapturePhotoSource: PhotoSource {
         return e
     }
 
-    // MARK: Превью и загрузка
+    // MARK: Запросы к файлам (таймаут + отказ при отключении)
+
+    private enum Watch {
+        /// Ошибка после одного `timeout`.
+        case fixed
+        /// Ошибка после `timeout` без роста `Progress.completedUnitCount`.
+        case progress
+    }
+
+    /// `start` запускает запрос и возвращает его `Progress` (если есть); колбэк запроса завершает `signal`.
+    /// Ожидание прерывается отключением камеры (`resetSession`) и таймаутом.
+    private func perform<T: Sendable>(
+        _ what: String, watch: Watch, start: (Signal<T>) -> Progress?
+    ) async throws -> T {
+        guard camera != nil else { throw DeviceError.disconnected }
+        let signal = Signal<T>()
+        let id = ObjectIdentifier(signal)
+        pendingOps[id] = { [weak signal] error in signal?.finish(.failure(error)) }
+        defer { pendingOps[id] = nil }
+        let idle = IdleWatch(progress: start(signal), maxIdlePeriodsWithoutProgress: Self.periodsWithoutProgress)
+        return try await signal.wait(period: Self.timeout) { [weak self] in
+            guard let cam = self?.camera else { return DeviceError.disconnected }
+            if case .progress = watch, !idle.stalled() { return nil }
+            return cam.isAccessRestrictedAppleDevice
+                ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) не отвечает 30 с")
+        }
+    }
 
     private func thumbnail(of file: ICCameraFile, maxPixel: Int) async throws -> CGImage {
-        let data: Data = try await withCheckedThrowingContinuation { c in
+        let data: Data = try await perform("превью", watch: .fixed) { signal in
             file.requestThumbnailData(options: [.imageSourceThumbnailMaxPixelSize: maxPixel]) { @Sendable data, error in
-                if let data { c.resume(returning: data) } else {
-                    c.resume(throwing: error.map(mapICCError) ?? DeviceError.service("пустое превью"))
-                }
+                let r: Result<Data, any Error> = data.map { .success($0) }
+                    ?? .failure(error.map(mapICCError) ?? DeviceError.service("пустое превью"))
+                Task { @MainActor in signal.finish(r) }
             }
+            return nil
         }
         guard let src = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(src, 0, nil)
@@ -227,7 +269,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
         return image
     }
 
-    /// Оригинал во временную папку analysis → уменьшение → удаление файла (в любом исходе).
+    /// Оригинал во временную папку analysis → уменьшение → удаление папки (в любом исходе, в т. ч. таймаут).
     private func downsampledOriginal(of file: ICCameraFile, maxPixel: Int) async throws -> CGImage {
         let dir = try AppPaths.analysisCache().appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -245,12 +287,21 @@ public final class ImageCapturePhotoSource: PhotoSource {
         return image
     }
 
+    private func downloadReusingExisting(_ file: ICCameraFile, to directory: URL) async throws -> URL {
+        if let name = file.name {
+            let existing = directory.appending(path: name)
+            let size = (try? existing.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            if let size, Int64(size) == Int64(file.fileSize) { return existing }
+        }
+        return try await requestDownload(file, to: directory)
+    }
+
     private func requestDownload(_ file: ICCameraFile, to directory: URL) async throws -> URL {
-        let saved: String = try await withCheckedThrowingContinuation { c in
-            _ = file.requestDownload(options: [.downloadsDirectoryURL: directory, .overwrite: false]) { @Sendable name, error in
-                if let error { c.resume(throwing: mapICCError(error)) } else if let name { c.resume(returning: name) } else {
-                    c.resume(throwing: DeviceError.service("загрузка без имени файла"))
-                }
+        let saved: String = try await perform("загрузка \(file.name ?? "?")", watch: .progress) { signal in
+            file.requestDownload(options: [.downloadsDirectoryURL: directory, .overwrite: false]) { @Sendable name, error in
+                let r: Result<String, any Error> = error.map { .failure(mapICCError($0)) }
+                    ?? name.map { .success($0) } ?? .failure(DeviceError.service("загрузка без имени файла"))
+                Task { @MainActor in signal.finish(r) }
             }
         }
         return saved.hasPrefix("/") ? URL(filePath: saved) : directory.appending(path: saved)
@@ -287,7 +338,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private func findCamera() async throws -> ICCameraDevice {
         for device in browser.devices ?? [] { deviceAdded(device) }
         if let camera { return camera }
-        let signal = Signal()
+        let signal = Signal<Void>()
         deviceSignal = signal
         defer { deviceSignal = nil }
         try await signal.wait(period: Self.timeout) { DeviceError.notFound }
@@ -296,7 +347,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
     }
 
     private func openSession(_ cam: ICCameraDevice) async throws {
-        let signal = Signal()
+        let signal = Signal<Void>()
         sessionSignal = signal
         defer { sessionSignal = nil }
         cam.requestOpenSession(options: nil) { @Sendable error in
@@ -311,7 +362,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
 
     /// Ждёт `deviceDidBecomeReady(withCompleteContentCatalog:)`; падает, только если 30 с нет прогресса.
     private func waitForCatalog() async throws {
-        let signal = Signal()
+        let signal = Signal<Void>()
         catalogSignal = signal
         defer { catalogSignal = nil }
         lastCatalogProgress = nil
@@ -327,9 +378,9 @@ public final class ImageCapturePhotoSource: PhotoSource {
         }
     }
 
-    // MARK: События ImageCaptureCore (главный актор)
+    // MARK: События ImageCaptureCore (главный актор, вызывает EventRelay)
 
-    fileprivate func deviceAdded(_ device: ICDevice) {
+    func deviceAdded(_ device: ICDevice) {
         guard let cam = device as? ICCameraDevice else { return }
         let matches = cameraMatches(serial: cam.serialNumberString, udid: udid)
         if !browsedCameras.contains(where: { $0.serial == cam.serialNumberString && $0.name == (cam.name ?? "") }) {
@@ -340,25 +391,27 @@ public final class ImageCapturePhotoSource: PhotoSource {
         deviceSignal?.finish(.success(()))
     }
 
-    fileprivate func deviceGone(_ device: ICDevice) {
+    func deviceGone(_ device: ICDevice) {
         guard device === camera else { return }
         camera?.delegate = nil
         camera = nil
         resetSession(error: DeviceError.disconnected)
     }
 
-    fileprivate func sessionClosed(_ device: ICDevice) {
+    func sessionClosed(_ device: ICDevice) {
         guard device === camera else { return }
         resetSession(error: DeviceError.disconnected)
     }
 
-    fileprivate func catalogDidComplete(_ device: ICDevice) {
+    func catalogDidComplete(_ device: ICDevice) {
         guard device === camera else { return }
         catalogComplete = true
         catalogSignal?.finish(.success(()))
     }
 
-    fileprivate func accessRestricted(_ device: ICDevice) {
+    /// Блокировка прерывает подключение; запросы к файлам не обрываются (удаление может идти дальше) —
+    /// если они встанут, их таймаут вернёт `.locked`.
+    func accessRestricted(_ device: ICDevice) {
         guard device === camera else { return }
         readyTask = nil
         sessionSignal?.finish(.failure(DeviceError.locked))
@@ -369,16 +422,11 @@ public final class ImageCapturePhotoSource: PhotoSource {
         catalogComplete = false
         readyTask = nil
         entries = [:]
+        catalogItems = []
         sessionSignal?.finish(.failure(error))
         catalogSignal?.finish(.failure(error))
+        for fail in pendingOps.values { fail(error) }
     }
-}
-
-// MARK: - Вспомогательное
-
-func mapICCError(_ error: any Error) -> DeviceError {
-    let ns = error as NSError
-    return .service("ImageCaptureCore \(ns.domain) \(ns.code): \(ns.localizedDescription)")
 }
 
 /// Удалённые файлы: по идентичности объекта, запасной вариант — имя + размер.
@@ -398,90 +446,4 @@ private struct DeletedFiles: Sendable {
     func contains(_ file: ICCameraFile) -> Bool {
         ids.contains(ObjectIdentifier(file)) || file.name.map { nameSize.contains("\($0)|\(file.fileSize)") } == true
     }
-}
-
-/// Одноразовый сигнал: продолжение возобновляется ровно один раз (успех, ошибка события или таймаут).
-@MainActor
-private final class Signal {
-    private var continuation: CheckedContinuation<Void, any Error>?
-    private var outcome: Result<Void, any Error>?
-
-    func finish(_ result: Result<Void, any Error>) {
-        guard outcome == nil else { return }
-        outcome = result
-        continuation?.resume(with: result)
-        continuation = nil
-    }
-
-    /// Каждые `period` вызывает `onTimeout`: nil — ждать ещё период, ошибка — завершить ею.
-    func wait(period: Duration, onTimeout: @escaping @MainActor () -> (any Error)?) async throws {
-        let watchdog = Task { @MainActor [weak self] in
-            while true {
-                try? await Task.sleep(for: period)
-                guard !Task.isCancelled, let self, self.outcome == nil else { return }
-                if let error = onTimeout() {
-                    self.finish(.failure(error))
-                    return
-                }
-            }
-        }
-        defer { watchdog.cancel() }
-        if let outcome { return try outcome.get() }
-        try await withCheckedThrowingContinuation { continuation = $0 }
-    }
-}
-
-private struct UncheckedBox<T>: @unchecked Sendable { let value: T }
-
-/// Делегат браузера и камеры. ImageCaptureCore держит делегатов как unowned(unsafe), поэтому
-/// реле живёт столько же, сколько источник, и пересылает события на главный актор.
-@MainActor
-private final class EventRelay: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
-    weak var owner: ImageCapturePhotoSource?
-
-    nonisolated private func forward(_ device: ICDevice, _ body: @escaping @MainActor (ImageCapturePhotoSource, ICDevice) -> Void) {
-        let box = UncheckedBox(value: device)
-        let work = UncheckedBox(value: body)
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { if let owner = self.owner { work.value(owner, box.value) } }
-        } else {
-            Task { @MainActor in if let owner = self.owner { work.value(owner, box.value) } }
-        }
-    }
-
-    // ICDeviceBrowserDelegate
-    nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
-        forward(device) { $0.deviceAdded($1) }
-    }
-    nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
-        forward(device) { $0.deviceGone($1) }
-    }
-
-    // ICDeviceDelegate
-    nonisolated func didRemove(_ device: ICDevice) { forward(device) { $0.deviceGone($1) } }
-    nonisolated func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {}
-    nonisolated func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
-        forward(device) { $0.sessionClosed($1) }
-    }
-
-    // ICCameraDeviceDelegate
-    nonisolated func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
-        forward(device) { $0.catalogDidComplete($1) }
-    }
-    nonisolated func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
-        forward(device) { $0.accessRestricted($1) }
-    }
-    nonisolated func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {}
-    nonisolated func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}
-    nonisolated func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {}
-    nonisolated func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {}
-    nonisolated func cameraDevice(
-        _ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?, for item: ICCameraItem, error: (any Error)?
-    ) {}
-    nonisolated func cameraDevice(
-        _ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?, for item: ICCameraItem,
-        error: (any Error)?
-    ) {}
-    nonisolated func cameraDeviceDidChangeCapability(_ camera: ICCameraDevice) {}
-    nonisolated func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
 }
