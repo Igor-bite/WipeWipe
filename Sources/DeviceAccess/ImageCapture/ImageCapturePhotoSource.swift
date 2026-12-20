@@ -56,13 +56,16 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private var pendingOps: [ObjectIdentifier: @MainActor (DeviceError) -> Void] = [:]
 
     private struct Entry {
-        let file: ICCameraFile
-        let attachments: [ICCameraFile]
+        let part: CatalogPart<ICCameraFile>
         let item: PhotoItem
+        var file: ICCameraFile { part.file }
+        var attachments: [ICCameraFile] { part.attachments }
     }
     private var entries: [PhotoKey: Entry] = [:]
     /// Текущий каталог в исходном порядке (для расширения выбора до групп).
     private var catalogItems: [PhotoItem] = []
+    /// Ключи, удалённые этим источником (за всё время его жизни): повторный `delete` их просто возвращает.
+    private var deletedKeys: Set<PhotoKey> = []
 
     public private(set) var browsedCameras: [ICCCameraSummary] = []
 
@@ -110,29 +113,24 @@ public final class ImageCapturePhotoSource: PhotoSource {
         }
     }
 
-    /// Выгружает `item` и всю его группу (пара Live Photo) со спутниками AAE/XMP в `directory`;
-    /// возвращает URL самого `item`. Файл с тем же именем и размером, уже лежащий в `directory`,
-    /// не качается повторно (повторный вызов для второй части пары ничего не дублирует);
-    /// содержимое всё равно проверяет сверка копии (размер + SHA-256 через AFC).
+    /// Выгружает только `item` и его спутники AAE/XMP (без пары по группе — группы собирает вызывающий).
+    /// Всегда создаёт **новые** файлы в `directory` (при совпадении имени — "IMG_1-1.HEIC"), никогда не
+    /// возвращает уже лежавший там файл. Вызывающий передаёт свою отдельную временную папку.
     public func download(_ item: PhotoItem, to directory: URL) async throws -> URL {
-        let group = try expandedTargets([item])
+        let files = try downloadTargets(for: item.key) { entries[$0]?.part }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var requested: URL?
-        for member in group {
-            let e = try entry(for: member)
-            let url = try await downloadReusingExisting(e.file, to: directory)
-            for attachment in e.attachments { _ = try await downloadReusingExisting(attachment, to: directory) }
-            if member.key == item.key { requested = url }
-        }
-        guard let requested else { throw DeviceError.service("фото не из текущего каталога: \(item.key.name)") }
-        return requested
+        var urls: [URL] = []
+        for file in files { urls.append(try await downloadNewFile(file, to: directory)) }
+        return urls[0]
     }
 
     /// Удаляет `items` вместе с их группами (пара Live Photo) и спутниками AAE/XMP.
-    /// Возвращает ключи всех реально удалённых элементов, включая расширение.
+    /// Возвращает ключи всех реально удалённых элементов, включая расширение. Идемпотентно: ключи,
+    /// уже удалённые этим источником, возвращаются без обращения к устройству.
     public func delete(_ items: [PhotoItem]) async throws -> Set<PhotoKey> {
-        let targets = try expandedTargets(items).map { try entry(for: $0) }
-        guard !targets.isEmpty else { return [] }
+        let plan = try planDeletion(items, catalog: catalogItems, deletedKeys: deletedKeys)
+        let targets = try plan.toDelete.map { try entry(for: $0) }
+        guard !targets.isEmpty else { return plan.alreadyDeleted }
         guard let cam = camera else { throw DeviceError.disconnected }
         if cam.isAccessRestrictedAppleDevice { throw DeviceError.locked }
         if cam.isLocked { throw DeviceError.service("камера запрещает удаление (isLocked)") }
@@ -157,10 +155,11 @@ public final class ImageCapturePhotoSource: PhotoSource {
             entries[t.item.key] = nil
         }
         catalogItems.removeAll { keys.contains($0.key) }
-        return keys
+        deletedKeys.formUnion(keys)
+        return keys.union(plan.alreadyDeleted)
     }
 
-    /// Что реально затронут `download`/`delete`: выбор, расширенный до целых групп текущего каталога.
+    /// Что реально затронет `delete`: выбор, расширенный до целых групп текущего каталога.
     public func expandedTargets(_ items: [PhotoItem]) throws -> [PhotoItem] {
         try expandTargets(items, catalog: catalogItems)
     }
@@ -206,9 +205,11 @@ public final class ImageCapturePhotoSource: PhotoSource {
                 pixelWidth: part.file.width, pixelHeight: part.file.height,
                 durationSeconds: isVideoUTI(part.uti) ? part.file.duration : nil,
                 groupID: part.groupID, kind: part.kind)
-            entries[part.key] = Entry(file: part.file, attachments: part.attachments, item: item)
+            entries[part.key] = Entry(part: part, item: item)
             return item
         }
+        // Файл снова в каталоге (например, удаление не дошло) — он больше не считается удалённым.
+        deletedKeys.subtract(catalogItems.map(\.key))
         return catalogItems
     }
 
@@ -247,8 +248,9 @@ public final class ImageCapturePhotoSource: PhotoSource {
         defer { pendingOps[id] = nil }
         let idle = IdleWatch(progress: start(signal), maxIdlePeriodsWithoutProgress: Self.periodsWithoutProgress)
         return try await signal.wait(period: Self.timeout) { [weak self] in
+            if case .progress = watch, self?.camera != nil, !idle.stalled() { return nil }
+            idle.cancel()  // бросаем запрос — просим ImageCaptureCore его остановить
             guard let cam = self?.camera else { return DeviceError.disconnected }
-            if case .progress = watch, !idle.stalled() { return nil }
             return cam.isAccessRestrictedAppleDevice
                 ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) не отвечает 30 с")
         }
@@ -287,18 +289,22 @@ public final class ImageCapturePhotoSource: PhotoSource {
         return image
     }
 
-    private func downloadReusingExisting(_ file: ICCameraFile, to directory: URL) async throws -> URL {
-        if let name = file.name {
-            let existing = directory.appending(path: name)
-            let size = (try? existing.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-            if let size, Int64(size) == Int64(file.fileSize) { return existing }
-        }
-        return try await requestDownload(file, to: directory)
+    /// Загрузка под именем, которого в `directory` ещё нет; результат проверяется на «не старый файл».
+    private func downloadNewFile(_ file: ICCameraFile, to directory: URL) async throws -> URL {
+        let before = Set((try? FileManager.default.contentsOfDirectory(atPath: directory.path(percentEncoded: false))) ?? [])
+        let target = uniqueFilename(file.name ?? "file", existing: before)
+        let url = try await requestDownload(file, to: directory, saveAs: target)
+        guard !before.contains(url.lastPathComponent),
+              url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL
+        else { throw DeviceError.service("загрузка вернула существующий файл: \(url.lastPathComponent)") }
+        return url
     }
 
-    private func requestDownload(_ file: ICCameraFile, to directory: URL) async throws -> URL {
+    private func requestDownload(_ file: ICCameraFile, to directory: URL, saveAs: String? = nil) async throws -> URL {
+        var options: [ICDownloadOption: Any] = [.downloadsDirectoryURL: directory, .overwrite: false]
+        if let saveAs { options[.saveAsFilename] = saveAs }
         let saved: String = try await perform("загрузка \(file.name ?? "?")", watch: .progress) { signal in
-            file.requestDownload(options: [.downloadsDirectoryURL: directory, .overwrite: false]) { @Sendable name, error in
+            file.requestDownload(options: options) { @Sendable name, error in
                 let r: Result<String, any Error> = error.map { .failure(mapICCError($0)) }
                     ?? name.map { .success($0) } ?? .failure(DeviceError.service("загрузка без имени файла"))
                 Task { @MainActor in signal.finish(r) }

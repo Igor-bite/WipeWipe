@@ -105,7 +105,7 @@ func assembleCatalog<F>(_ files: [CatalogInput<F>]) -> [CatalogPart<F>] {
     }
 }
 
-/// Цели выгрузки/удаления: все элементы должны быть из текущего каталога; выбор расширяется до целых групп
+/// Цели удаления: все элементы должны быть из текущего каталога; выбор расширяется до целых групп
 /// (Live Photo никогда не разрывается). Группы берутся из каталога, а не из переданных копий.
 func expandTargets(_ items: [PhotoItem], catalog: [PhotoItem]) throws -> [PhotoItem] {
     let byKey = Dictionary(catalog.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
@@ -116,4 +116,38 @@ func expandTargets(_ items: [PhotoItem], catalog: [PhotoItem]) throws -> [PhotoI
         return c
     }
     return expandGroups(current, in: catalog)
+}
+
+struct DeletionPlan: Equatable {
+    /// Что отдать ImageCaptureCore: выбор, расширенный до целых групп, без уже удалённого.
+    let toDelete: [PhotoItem]
+    /// Запрошенные ключи, уже удалённые в этой сессии: возвращаются как удалённые без обращения к устройству.
+    let alreadyDeleted: Set<PhotoKey>
+}
+
+/// Удаление идемпотентно в пределах сессии: после `delete([heic])` пара MOV удалена и убрана из каталога,
+/// поэтому повторный `delete([mov])` не обращается к устройству и не падает. Ключи, которых не было ни в
+/// каталоге, ни среди удалённых, — ошибка.
+func planDeletion(_ items: [PhotoItem], catalog: [PhotoItem], deletedKeys: Set<PhotoKey>) throws -> DeletionPlan {
+    let already = Set(items.map(\.key).filter(deletedKeys.contains))
+    let rest = items.filter { !already.contains($0.key) }
+    let toDelete = try expandTargets(rest, catalog: catalog).filter { !deletedKeys.contains($0.key) }
+    return DeletionPlan(toDelete: toDelete, alreadyDeleted: already)
+}
+
+/// Файлы для `download`: только сам элемент и его не-медиа спутники (AAE/XMP), без пары по группе.
+func downloadTargets<F>(for key: PhotoKey, lookup: (PhotoKey) -> CatalogPart<F>?) throws -> [F] {
+    guard let part = lookup(key) else { throw DeviceError.service("фото не из текущего каталога: \(key.name)") }
+    return [part.file] + part.attachments
+}
+
+/// Имя, которого нет среди `existing`: "IMG_1.HEIC" → "IMG_1-1.HEIC" → "IMG_1-2.HEIC"…
+func uniqueFilename(_ name: String, existing: Set<String>) -> String {
+    guard existing.contains(name) else { return name }
+    let dot = name.lastIndex(of: ".").flatMap { $0 == name.startIndex ? nil : $0 }
+    let stem = dot.map { String(name[..<$0]) } ?? name
+    let ext = dot.map { String(name[$0...]) } ?? ""
+    var n = 1
+    while existing.contains("\(stem)-\(n)\(ext)") { n += 1 }
+    return "\(stem)-\(n)\(ext)"
 }

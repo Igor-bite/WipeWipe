@@ -52,6 +52,8 @@ final class IdleWatch {
         self.maxIdlePeriodsWithoutProgress = maxIdlePeriodsWithoutProgress
     }
 
+    func cancel() { progress?.cancel() }
+
     /// true — за прошедший период не было прогресса (или, без `Progress`, исчерпан лимит периодов).
     func stalled() -> Bool {
         guard let progress else {

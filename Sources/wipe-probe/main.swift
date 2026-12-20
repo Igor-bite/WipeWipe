@@ -113,7 +113,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
     }
     let deleted = try await source.delete([item])
     for t in targets { print("\(deleted.contains(t.key) ? "удалён" : "НЕ удалён"): \(t.key.name)") }
-    guard deleted.contains(item.key) else { exit(1) }
+    guard targets.allSatisfy({ deleted.contains($0.key) }) else { exit(1) }
     print("Проверьте на iPhone альбом «Недавно удалённые» и запишите итог в docs/device-findings.md.")
 }
 

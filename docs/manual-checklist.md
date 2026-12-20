@@ -27,7 +27,7 @@
 1. На iPhone выключить Live (значок в «Камере»), сделать тестовый снимок чего угодно.
 2. `swift run wipe-probe photos` — найти в выводе имя этого снимка (последний `IMG_XXXX.HEIC`; если его нет среди первых 20, посмотреть имя на iPhone: «Фото → снимок → ⓘ»).
 3. `swift run wipe-probe delete-test IMG_XXXX.HEIC` — проверить список: напечатан этот файл (имя, размер, дата) и, если есть, его пара Live Photo и спутники AAE/XMP — удаляются все перечисленные. Ввести `yes`.
-4. Ожидается «удалён: IMG_XXXX.HEIC» (и «удалён» для каждой части группы). На iPhone открыть «Фото → Альбомы → Недавно удалённые».
+4. Ожидается «удалён: IMG_XXXX.HEIC» (и «удалён» для каждой части группы); если хоть одна строка «НЕ удалён» — команда выходит с кодом 1. На iPhone открыть «Фото → Альбомы → Недавно удалённые».
 - [ ] Снимок оказался в «Недавно удалённых» → в docs/device-findings.md §11.1 записать «recentlyDeleted»; `DeviceFindings.photoDeletionMode` оставить `.recentlyDeleted`.
 - [ ] Снимка там нет (удалён безвозвратно) → записать «permanent» и поменять `DeviceFindings.photoDeletionMode` на `.permanent` (Sources/DeviceAccess/ImageCapture/ImageCapturePhotoSource.swift).
 - [ ] Записать, что напечатала строка «Удаление (ICCameraDeviceCanDeleteOneFile)».

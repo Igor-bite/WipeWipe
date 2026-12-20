@@ -76,7 +76,7 @@ private func summary(_ parts: [CatalogPart<String>]) -> [String] {
     #expect(summary(parts) == ["IMG_1.HEIC|G1|photo|", "IMG_3.MOV|-|video|"])
 }
 
-// Ревью, Important 2: delete/download расширяют выбор до всей группы текущего каталога.
+// Ревью, Important 2: delete расширяет выбор до всей группы текущего каталога.
 @Test func targetsExpandToWholeGroup() throws {
     let heic = PhotoItem(
         key: PhotoKey(name: "IMG_1.HEIC", size: 1, created: Date(timeIntervalSince1970: 0)), dcimPath: nil,
@@ -97,4 +97,62 @@ private func summary(_ parts: [CatalogPart<String>]) -> [String] {
     #expect(throws: DeviceError.service("фото не из текущего каталога: IMG_9.HEIC")) {
         try expandTargets([heic, stranger], catalog: catalog)
     }
+}
+
+// Ревью r2 (R12): удаление расширяет группу и идемпотентно в пределах сессии.
+private func photo(_ name: String, group: String? = nil) -> PhotoItem {
+    PhotoItem(
+        key: PhotoKey(name: name, size: 1, created: Date(timeIntervalSince1970: 0)), dcimPath: nil,
+        uti: name.hasSuffix(".MOV") ? mov : "public.heic", pixelWidth: 1, pixelHeight: 1, durationSeconds: nil,
+        groupID: group, kind: group == nil ? .photo : .livePhoto)
+}
+
+@Test func deletionPlanExpandsGroupOnFirstDelete() throws {
+    let heic = photo("IMG_1.HEIC", group: "G1"), pair = photo("IMG_1.MOV", group: "G1")
+    let plan = try planDeletion([heic], catalog: [heic, pair], deletedKeys: [])
+    #expect(plan.toDelete.map(\.key.name) == ["IMG_1.HEIC", "IMG_1.MOV"])
+    #expect(plan.alreadyDeleted.isEmpty)
+}
+
+@Test func deletionPlanReturnsAlreadyDeletedWithoutDeviceCall() throws {
+    // После delete([heic]) MOV удалён вместе с ним и убран из каталога; delete([mov]) не должен падать.
+    let heic = photo("IMG_1.HEIC", group: "G1"), pair = photo("IMG_1.MOV", group: "G1"), solo = photo("IMG_2.HEIC")
+    let deleted: Set<PhotoKey> = [heic.key, pair.key]
+    let plan = try planDeletion([pair], catalog: [solo], deletedKeys: deleted)
+    #expect(plan.toDelete.isEmpty)
+    #expect(plan.alreadyDeleted == [pair.key])
+    let mixed = try planDeletion([pair, solo], catalog: [solo], deletedKeys: deleted)
+    #expect(mixed.toDelete.map(\.key.name) == ["IMG_2.HEIC"])
+    #expect(mixed.alreadyDeleted == [pair.key])
+}
+
+@Test func deletionPlanStillRejectsKeysNeverInCatalog() {
+    let solo = photo("IMG_2.HEIC"), stranger = photo("IMG_9.HEIC")
+    #expect(throws: DeviceError.service("фото не из текущего каталога: IMG_9.HEIC")) {
+        try planDeletion([solo, stranger], catalog: [solo], deletedKeys: [])
+    }
+}
+
+// Ревью r2 (R13): выгрузка — только сам файл и его AAE/XMP, без пары.
+@Test func downloadTargetsAreItemAndAttachmentsOnly() throws {
+    let parts = assembleCatalog([
+        input("IMG_1.HEIC", group: "G1", sidecars: [input("IMG_1.AAE", uti: aae)]),
+        input("IMG_1.MOV", uti: mov, group: "G1"),
+    ])
+    let byKey = Dictionary(uniqueKeysWithValues: parts.map { ($0.key, $0) })
+    let heicKey = PhotoKey(name: "IMG_1.HEIC", size: 10, created: Date(timeIntervalSince1970: 100))
+    let movKey = PhotoKey(name: "IMG_1.MOV", size: 10, created: Date(timeIntervalSince1970: 100))
+    #expect(try downloadTargets(for: heicKey, lookup: { byKey[$0] }) == ["IMG_1.HEIC", "IMG_1.AAE"])
+    #expect(try downloadTargets(for: movKey, lookup: { byKey[$0] }) == ["IMG_1.MOV"])
+    let missing = PhotoKey(name: "IMG_9.HEIC", size: 1, created: Date(timeIntervalSince1970: 0))
+    #expect(throws: DeviceError.service("фото не из текущего каталога: IMG_9.HEIC")) {
+        try downloadTargets(for: missing) { byKey[$0] }
+    }
+}
+
+@Test func uniqueFilenameNeverReusesExisting() {
+    #expect(uniqueFilename("IMG_1.HEIC", existing: []) == "IMG_1.HEIC")
+    #expect(uniqueFilename("IMG_1.HEIC", existing: ["IMG_1.HEIC"]) == "IMG_1-1.HEIC")
+    #expect(uniqueFilename("IMG_1.HEIC", existing: ["IMG_1.HEIC", "IMG_1-1.HEIC"]) == "IMG_1-2.HEIC")
+    #expect(uniqueFilename("README", existing: ["README"]) == "README-1")
 }
