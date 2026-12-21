@@ -70,5 +70,8 @@
 - Превью при запросе 1024 px: 768×1024 (фото), 1024×576 (видео) — анализ идёт по превью, без скачивания оригиналов.
 - `dcimPath` найден у 4598 из 5428: у остальных сверка копии невозможна → с копией они не удаляются (failedVerification).
   Проверить, какие это файлы (вероятно, вне `/DCIM` или с другими именами).
-- В первых 20 файлах `groupUUID`, `burstUUID`, `sidecarFiles` пусты, заполнен только `relatedUUID` (`<UUID>/L0/001`).
-  Связь Live Photo (HEIC+MOV) по этим полям пока не подтверждена — проверить на конкретном Live Photo.
+- Live Photo в режиме `originalAssets`: у HEIC `groupUUID` заполнен и `sidecarFiles` содержит `IMG_xxxx.MOV`
+  (248 таких снимков); тот же MOV перечислен и в `mediaFiles` отдельно, с `groupUUID = nil`. `relatedUUID` у HEIC и MOV
+  разные — для связи не годится. Связь строится по `sidecarFiles` (`assembleCatalog`), как и задумано.
+- Правки: `IMG_xxxx.AAE` и `IMG_Oxxxx.AAE` приходят в `sidecarFiles` снимка → вложения, выгружаются и удаляются вместе с ним.
+- Без `originalAssets` (по умолчанию) связи HEIC↔MOV нет вовсе — режим оригиналов обязателен.
