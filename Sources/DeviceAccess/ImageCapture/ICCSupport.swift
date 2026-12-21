@@ -23,10 +23,12 @@ final class Signal<T: Sendable> {
     }
 
     /// Каждые `period` вызывает `onTimeout`: nil — ждать ещё период, ошибка — завершить ею.
-    /// Отмена ожидающей задачи сразу завершает ожидание `CancellationError`, предварительно вызвав
-    /// `onCancel` (например, `Progress.cancel()` — попросить ImageCaptureCore остановить запрос).
+    /// `cancellable` — отмена ожидающей задачи сразу завершает ожидание `CancellationError`, предварительно
+    /// вызвав `onCancel` (например, `Progress.cancel()` — попросить ImageCaptureCore остановить запрос).
+    /// `cancellable: false` — отмена задачи игнорируется: ждём настоящий итог запроса, таймаут или
+    /// отключение (для удаления на iPhone — иначе журнал разойдётся с телефоном).
     func wait(
-        period: Duration, onCancel: (@MainActor () -> Void)? = nil,
+        period: Duration, cancellable: Bool = true, onCancel: (@MainActor () -> Void)? = nil,
         onTimeout: @escaping @MainActor () -> (any Error)?
     ) async throws -> T {
         let watchdog = Task { @MainActor [weak self] in
@@ -41,6 +43,9 @@ final class Signal<T: Sendable> {
         }
         defer { watchdog.cancel() }
         if let outcome { return try outcome.get() }
+        guard cancellable else {
+            return try await withCheckedThrowingContinuation { continuation = $0 }
+        }
         return try await withTaskCancellationHandler {
             if let outcome { return try outcome.get() }
             if Task.isCancelled { cancel(onCancel) }

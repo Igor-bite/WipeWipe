@@ -157,7 +157,11 @@ public final class ImageCapturePhotoSource: PhotoSource {
             throw DeviceError.service("камера не поддерживает удаление файлов")
         }
         let files = targets.flatMap { [$0.file] + $0.attachments }
-        let deleted: DeletedFiles = try await perform("удаление", watch: .transfer(downloadsTo: nil)) { signal in
+        // Не отменяемо: отмена задачи не останавливает удаление на iPhone, поэтому ждём настоящий итог —
+        // иначе журнал запишет «отменено», а файлы всё равно пропадут с телефона.
+        let deleted: DeletedFiles = try await perform(
+            "удаление", watch: .transfer(downloadsTo: nil), cancellable: false
+        ) { signal in
             cam.requestDeleteFiles(
                 files,
                 deleteFailed: { @Sendable _ in },
@@ -258,10 +262,10 @@ public final class ImageCapturePhotoSource: PhotoSource {
     }
 
     /// `start` запускает запрос и возвращает его `Progress` (если есть); колбэк запроса завершает `signal`.
-    /// Ожидание прерывается отключением камеры (`resetSession`), таймаутом и отменой задачи (запрос
-    /// ImageCaptureCore при этом просится остановиться через `Progress.cancel()`).
+    /// Ожидание прерывается отключением камеры (`resetSession`), таймаутом и — если `cancellable` — отменой
+    /// задачи (запрос ImageCaptureCore при этом просится остановиться через `Progress.cancel()`).
     private func perform<T: Sendable>(
-        _ what: String, watch: Watch, start: (Signal<T>) -> Progress?
+        _ what: String, watch: Watch, cancellable: Bool = true, start: (Signal<T>) -> Progress?
     ) async throws -> T {
         guard camera != nil else { throw DeviceError.disconnected }
         let signal = Signal<T>()
@@ -276,18 +280,30 @@ public final class ImageCapturePhotoSource: PhotoSource {
         case .fixed:
             (period, directory, stuck) = (Self.timeout, nil, "не отвечает 30 с")
         case .transfer(let dir):
-            (period, directory, stuck) = (Self.stallPoll, dir, "не продвигается 60 с")
+            let limit = progress == nil && dir == nil ? Self.stallLimitWithoutSignals : Self.stallLimit
+            let text = "не продвигается \(Self.describe(limit))"
+            (period, directory, stuck) = (
+                Self.stallPoll, dir,
+                cancellable ? text : "\(text) — итог неизвестен, проверьте устройство")
         }
         let stall = StallWatch(
             progress: progress, directory: directory,
             limit: Self.stallLimit, limitWithoutSignals: Self.stallLimitWithoutSignals)
-        return try await signal.wait(period: period, onCancel: { stall.cancel() }) { [weak self] in
+        return try await signal.wait(
+            period: period, cancellable: cancellable, onCancel: { stall.cancel() }
+        ) { [weak self] in
             if case .transfer = watch, self?.camera != nil, !stall.stalled(after: period) { return nil }
             stall.cancel()  // бросаем запрос — просим ImageCaptureCore его остановить
             guard let cam = self?.camera else { return DeviceError.disconnected }
             return cam.isAccessRestrictedAppleDevice
                 ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) \(stuck)")
         }
+    }
+
+    /// «60 с», «10 мин».
+    nonisolated static func describe(_ d: Duration) -> String {
+        let s = d.components.seconds
+        return s >= 60 && s % 60 == 0 ? "\(s / 60) мин" : "\(s) с"
     }
 
     private func thumbnail(of file: ICCameraFile, maxPixel: Int) async throws -> CGImage {

@@ -100,6 +100,31 @@ struct SignalCancellationTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    // Удаление на iPhone: отмена задачи не должна обрывать ожидание — иначе журнал запишет «отменено»,
+    // а телефон всё равно удалит файлы. Ждём настоящий итог запроса.
+    @Test func nonCancellableWaitIgnoresTaskCancellationAndReturnsRealOutcome() async throws {
+        let signal = Signal<Int>()
+        var cancelled = false
+        let task = Task { @MainActor in
+            try await signal.wait(period: .seconds(3600), cancellable: false, onCancel: { cancelled = true }) { nil }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        try await Task.sleep(for: .milliseconds(50))
+        signal.finish(.success(42))
+        #expect(try await task.value == 42)
+        #expect(!cancelled)
+    }
+
+    @Test func nonCancellableWaitStillEndsOnTimeoutError() async throws {
+        let signal = Signal<Int>()
+        let task = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await signal.wait(period: .milliseconds(10), cancellable: false) { DeviceErrorStub() }
+        }
+        await #expect(throws: DeviceErrorStub.self) { try await task.value }
+    }
+
     @Test func finishedSignalIgnoresLaterCancellation() async throws {
         let signal = Signal<Int>()
         let task = Task { @MainActor in try await signal.wait(period: .seconds(3600)) { nil } }
@@ -107,5 +132,15 @@ struct SignalCancellationTests {
         signal.finish(.success(7))
         #expect(try await task.value == 7)
         task.cancel()
+    }
+}
+
+private struct DeviceErrorStub: Error {}
+
+struct StallTextTests {
+    @Test func describesLimitsInRussian() {
+        #expect(ImageCapturePhotoSource.describe(.seconds(30)) == "30 с")
+        #expect(ImageCapturePhotoSource.describe(.seconds(60)) == "1 мин")
+        #expect(ImageCapturePhotoSource.describe(.seconds(600)) == "10 мин")
     }
 }
