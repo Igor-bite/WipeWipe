@@ -65,9 +65,16 @@ private func int64Value(_ v: Any?) -> Int64? {
     switch v {
     case let i as Int64: return i
     case let i as Int: return Int64(i)
-    case let d as Double: return Int64(d)
+    case let d as Double: return clampedInt64(d)
     default: return nil
     }
+}
+
+/// Без trap: NaN и бесконечность → nil, за пределами Int64 → граница, дробная часть отбрасывается.
+private func clampedInt64(_ d: Double) -> Int64? {
+    guard d.isFinite else { return nil }
+    if let exact = Int64(exactly: d.rounded(.towardZero)) { return exact }
+    return d < 0 ? .min : .max
 }
 
 func storageInfo(from dict: [String: Any]) throws -> StorageInfo {
