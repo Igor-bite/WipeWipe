@@ -96,7 +96,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
         print(matches.isEmpty ? "нет файла с именем «\(name)»" : "имя неоднозначно: \(matches.count) файлов «\(name)»")
         exit(1)
     }
-    // Источник удаляет группы целиком — показываем всё, что реально будет удалено.
+    // Источник удаляет ровно переданное — группу (Live Photo) собираем сами и показываем всё, что удалится.
     let targets = try source.expandedTargets([item])
     let attachments = targets.flatMap { source.diagnostics(for: $0)?.attachments ?? [] }
     print("Будет удалено с iPhone через ImageCaptureCore файлов: \(targets.count + attachments.count)")
@@ -111,7 +111,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
         print("отменено")
         exit(1)
     }
-    let deleted = try await source.delete([item])
+    let deleted = try await source.delete(targets)
     for t in targets { print("\(deleted.contains(t.key) ? "удалён" : "НЕ удалён"): \(t.key.name)") }
     guard targets.allSatisfy({ deleted.contains($0.key) }) else { exit(1) }
     print("Проверьте на iPhone альбом «Недавно удалённые» и запишите итог в docs/device-findings.md.")

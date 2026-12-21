@@ -125,19 +125,31 @@ func expandTargets(_ items: [PhotoItem], catalog: [PhotoItem]) throws -> [PhotoI
 }
 
 struct DeletionPlan: Equatable {
-    /// Что отдать ImageCaptureCore: выбор, расширенный до целых групп, без уже удалённого.
+    /// Что отдать ImageCaptureCore: ровно переданные элементы текущего каталога, без уже удалённого.
     let toDelete: [PhotoItem]
     /// Запрошенные ключи, уже удалённые в этой сессии: возвращаются как удалённые без обращения к устройству.
     let alreadyDeleted: Set<PhotoKey>
 }
 
-/// Удаление идемпотентно в пределах сессии: после `delete([heic])` пара MOV удалена и убрана из каталога,
-/// поэтому повторный `delete([mov])` не обращается к устройству и не падает. Ключи, которых не было ни в
-/// каталоге, ни среди удалённых, — ошибка.
+/// Удаляется **ровно** переданное (по ключу, элементы берутся из каталога) — без расширения до групп:
+/// целостность групп обеспечивает вызывающий (единица конвейера — целая группа, сверенная по своему
+/// снимку каталога). Каталог источника мог перестроиться посреди операции, и расширение по нему удалило бы
+/// члена группы без проверенной копии и без строки журнала.
+///
+/// Идемпотентно в пределах сессии: ключи, уже удалённые этим источником, возвращаются без обращения к
+/// устройству. Ключи, которых нет ни в каталоге, ни среди удалённых, пропускаются (не удаляются и не
+/// возвращаются); ошибка — только если не осталось ничего.
 func planDeletion(_ items: [PhotoItem], catalog: [PhotoItem], deletedKeys: Set<PhotoKey>) throws -> DeletionPlan {
     let already = Set(items.map(\.key).filter(deletedKeys.contains))
-    let rest = items.filter { !already.contains($0.key) }
-    let toDelete = try expandTargets(rest, catalog: catalog).filter { !deletedKeys.contains($0.key) }
+    let byKey = Dictionary(catalog.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    var seen = Set<PhotoKey>()
+    let toDelete = items.compactMap { item -> PhotoItem? in
+        guard !already.contains(item.key), seen.insert(item.key).inserted else { return nil }
+        return byKey[item.key]
+    }
+    if toDelete.isEmpty, already.isEmpty, let first = items.first {
+        throw DeviceError.service("фото не из текущего каталога: \(first.key.name)")
+    }
     return DeletionPlan(toDelete: toDelete, alreadyDeleted: already)
 }
 

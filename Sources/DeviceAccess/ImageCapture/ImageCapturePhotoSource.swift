@@ -32,7 +32,8 @@ public struct ICCFileDiagnostics: Sendable {
 /// Фото iPhone через ImageCaptureCore. Колбэки ImageCaptureCore приходят через главный run loop,
 /// поэтому класс живёт на главном акторе; процесс должен крутить главный run loop.
 ///
-/// `download` и `delete` всегда работают с целыми группами текущего каталога (Live Photo не разрывается).
+/// `download` и `delete` работают ровно с переданными элементами (плюс их спутники AAE/XMP); целые группы
+/// (Live Photo) собирает вызывающий — см. `expandedTargets`.
 @MainActor
 public final class ImageCapturePhotoSource: PhotoSource {
     public nonisolated let deletionMode: DeletionMode
@@ -134,13 +135,17 @@ public final class ImageCapturePhotoSource: PhotoSource {
         return urls[0]
     }
 
-    /// Удаляет `items` вместе с их группами (пара Live Photo) и спутниками AAE/XMP.
-    /// Возвращает ключи всех реально удалённых элементов, включая расширение. Идемпотентно: ключи,
-    /// уже удалённые этим источником, возвращаются без обращения к устройству.
+    /// Удаляет ровно `items` (и их спутники AAE/XMP), без расширения до групп по текущему каталогу —
+    /// целостность групп обеспечивает вызывающий. Элементы не из текущего каталога пропускаются (ошибка —
+    /// только если удалять нечего). Возвращает ключи реально удалённых. Идемпотентно: ключи, уже удалённые
+    /// этим источником, возвращаются без обращения к устройству.
     public func delete(_ items: [PhotoItem]) async throws -> Set<PhotoKey> {
         let plan = try planDeletion(items, catalog: catalogItems, deletedKeys: deletedKeys)
-        let targets = try plan.toDelete.map { try entry(for: $0) }
-        guard !targets.isEmpty else { return plan.alreadyDeleted }
+        let targets = plan.toDelete.compactMap { entries[$0.key] }
+        guard !targets.isEmpty else {
+            if plan.alreadyDeleted.isEmpty { throw DeviceError.service("фото не из текущего каталога") }
+            return plan.alreadyDeleted
+        }
         guard let cam = camera else { throw DeviceError.disconnected }
         if cam.isAccessRestrictedAppleDevice { throw DeviceError.locked }
         if cam.isLocked { throw DeviceError.service("камера запрещает удаление (isLocked)") }
@@ -169,7 +174,8 @@ public final class ImageCapturePhotoSource: PhotoSource {
         return keys.union(plan.alreadyDeleted)
     }
 
-    /// Что реально затронет `delete`: выбор, расширенный до целых групп текущего каталога.
+    /// Выбор, расширенный до целых групп текущего каталога (Live Photo) — для вызывающего, который сам
+    /// собирает группы перед `delete` (зонд).
     public func expandedTargets(_ items: [PhotoItem]) throws -> [PhotoItem] {
         try expandTargets(items, catalog: catalogItems)
     }

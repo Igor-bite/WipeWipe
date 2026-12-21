@@ -107,11 +107,16 @@ private func photo(_ name: String, group: String? = nil) -> PhotoItem {
         groupID: group, kind: group == nil ? .photo : .livePhoto)
 }
 
-@Test func deletionPlanExpandsGroupOnFirstDelete() throws {
+// Финальное ревью (I1): источник удаляет ровно переданное — группы собирает вызывающий (единица конвейера).
+@Test func deletionPlanDeletesOnlyGivenItemsWithoutRegrouping() throws {
     let heic = photo("IMG_1.HEIC", group: "G1"), pair = photo("IMG_1.MOV", group: "G1")
     let plan = try planDeletion([heic], catalog: [heic, pair], deletedKeys: [])
-    #expect(plan.toDelete.map(\.key.name) == ["IMG_1.HEIC", "IMG_1.MOV"])
+    #expect(plan.toDelete.map(\.key.name) == ["IMG_1.HEIC"])
     #expect(plan.alreadyDeleted.isEmpty)
+    // Каталог источника перестроился и группа изменилась — всё равно только переданное.
+    let solo = photo("IMG_1.HEIC")
+    let regrouped = try planDeletion([solo], catalog: [heic, pair], deletedKeys: [])
+    #expect(regrouped.toDelete.map(\.key.name) == ["IMG_1.HEIC"])
 }
 
 @Test func deletionPlanReturnsAlreadyDeletedWithoutDeviceCall() throws {
@@ -126,10 +131,13 @@ private func photo(_ name: String, group: String? = nil) -> PhotoItem {
     #expect(mixed.alreadyDeleted == [pair.key])
 }
 
-@Test func deletionPlanStillRejectsKeysNeverInCatalog() {
+@Test func deletionPlanSkipsKeysNotInCatalogButFailsWhenNothingKnown() throws {
     let solo = photo("IMG_2.HEIC"), stranger = photo("IMG_9.HEIC")
+    let plan = try planDeletion([solo, stranger], catalog: [solo], deletedKeys: [])
+    #expect(plan.toDelete.map(\.key.name) == ["IMG_2.HEIC"])
+    #expect(plan.alreadyDeleted.isEmpty)
     #expect(throws: DeviceError.service("фото не из текущего каталога: IMG_9.HEIC")) {
-        try planDeletion([solo, stranger], catalog: [solo], deletedKeys: [])
+        try planDeletion([stranger], catalog: [solo], deletedKeys: [])
     }
 }
 

@@ -337,7 +337,8 @@ final class FakePhotoSource: PhotoSource, @unchecked Sendable {
         try lock.withLock {
             _deleteCalls.append(selected.map(\.key.name))
             if let _deleteError { throw _deleteError }
-            let targets = Set(expandGroups(selected, in: items).map(\.key))
+            // Как ImageCapturePhotoSource: ровно переданное, без расширения до групп.
+            let targets = Set(selected.map(\.key))
             let deleted = Set(items.map(\.key)).intersection(targets)
             items.removeAll { deleted.contains($0.key) }
             for k in deleted { contents[k] = nil; attachments[k] = nil }

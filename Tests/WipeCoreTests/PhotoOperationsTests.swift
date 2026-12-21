@@ -120,6 +120,17 @@ struct PhotoOperationsTests {
         #expect(env.text(env.archived(mov.0)) == "VIDEO")
     }
 
+    @Test func deleteRemovesOnlyPipelineUnitEvenIfSourceGroupsDiffer() async throws {
+        // В каталоге источника HEIC и MOV — группа, а в снимке приложения MOV ещё не было (каталог
+        // перестроился посреди операции): удаляется ровно сверенное, MOV без копии и журнала остаётся.
+        let heic = photo("IMG_0003.HEIC", "PHOTO", group: "L"), mov = photo("IMG_0003.MOV", "VIDEO", group: "L")
+        let env = PhotoEnv([heic, mov])
+        let r = try await env.ops.delete([heic.0], catalog: [heic.0], keepCopy: true, archiveRoot: env.root)
+        #expect(r.deleted == [heic.0.key.description])
+        #expect(env.source.remaining == ["IMG_0003.MOV"])
+        #expect(env.source.deleteCalls == [["IMG_0003.HEIC"]])
+    }
+
     @Test func missingDCIMPathFailsVerificationAndKeepsPhoto() async throws {
         let p = photo("IMG_0005.HEIC", "MAIN", dcim: false)
         let env = PhotoEnv([p])
