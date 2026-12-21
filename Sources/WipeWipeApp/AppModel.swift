@@ -284,7 +284,11 @@ final class AppModel {
     // MARK: Кэш источников фото
 
     private func cameraStatus(for udid: String) -> CameraStatus {
-        if let backend = photoBackends[udid] { return backend.source.cameraStatus }
+        if let backend = photoBackends[udid] {
+            let status = backend.source.cameraStatus
+            if status == .restricted { backend.source.requestAccessIfRestricted() }
+            return status
+        }
         guard pendingSources.insert(udid).inserted else { return .absent }
         Task { @MainActor in
             defer { pendingSources.remove(udid) }

@@ -26,6 +26,18 @@ func cameraMatches(serial: String?, udid: String) -> Bool {
     return zip(a, b).allSatisfy { trimmed($0) == trimmed($1) }
 }
 
+/// iOS снимает ограничение доступа (`isAccessRestrictedAppleDevice`) только после запроса сессии с Mac
+/// при разблокированном экране (docs/device-findings.md). Запрашиваем, пока ограничено и сессии нет,
+/// не чаще `minInterval`.
+func shouldRequestAccess(
+    restricted: Bool, hasOpenSession: Bool, lastRequest: ContinuousClock.Instant?,
+    now: ContinuousClock.Instant, minInterval: Duration
+) -> Bool {
+    guard restricted, !hasOpenSession else { return false }
+    guard let lastRequest else { return true }
+    return now - lastRequest >= minInterval
+}
+
 /// Состояние камеры ImageCaptureCore для `DeviceSession`: нет совпавшей камеры → absent.
 func cameraStatus(found: Bool, restricted: Bool) -> CameraStatus {
     guard found else { return .absent }

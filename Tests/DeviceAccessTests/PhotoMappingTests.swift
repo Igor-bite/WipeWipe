@@ -68,3 +68,15 @@ import WipeCore
     #expect(isVideoUTI("public.mpeg-4"))
     #expect(!isVideoUTI("public.heic"))
 }
+
+// iOS снимает ограничение доступа (isAccessRestrictedAppleDevice) только после запроса сессии с Mac
+// (проверено на iPhone15,2 / iOS 26.6.2: openSession → -9943 «Please unlock», затем
+// cameraDeviceDidRemoveAccessRestriction и READY). Запрашиваем сами, не чаще minInterval.
+@Test func accessIsRequestedOnlyWhenRestrictedWithoutSessionAndThrottled() {
+    let t0 = ContinuousClock.now
+    #expect(shouldRequestAccess(restricted: true, hasOpenSession: false, lastRequest: nil, now: t0, minInterval: .seconds(10)))
+    #expect(!shouldRequestAccess(restricted: false, hasOpenSession: false, lastRequest: nil, now: t0, minInterval: .seconds(10)))
+    #expect(!shouldRequestAccess(restricted: true, hasOpenSession: true, lastRequest: nil, now: t0, minInterval: .seconds(10)))
+    #expect(!shouldRequestAccess(restricted: true, hasOpenSession: false, lastRequest: t0, now: t0 + .seconds(9), minInterval: .seconds(10)))
+    #expect(shouldRequestAccess(restricted: true, hasOpenSession: false, lastRequest: t0, now: t0 + .seconds(10), minInterval: .seconds(10)))
+}

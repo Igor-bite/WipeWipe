@@ -55,3 +55,20 @@
 - UDID lockdown: `00008120-001A2B3C4D5E6F7E`
 - `ICDevice.serialNumberString`: `00008120-01A2B3C4D5E6F7E` — ImageCaptureCore отбрасывает ведущие нули второй части.
 - Сопоставление: при одинаковом числе частей через «-» части сравниваются без ведущих нулей (`cameraMatches`).
+
+## Доступ к фото: isAccessRestrictedAppleDevice (проверено 2026-12-21, iPhone15,2, iOS 26.6.2)
+
+- Сразу после подключения камера ImageCaptureCore приходит с `isAccessRestrictedAppleDevice = true` даже при разблокированном экране.
+- `requestOpenSession` возвращает ошибку `-9943 «Please unlock “iPhone”»`, но сразу после этого приходит
+  `cameraDeviceDidRemoveAccessRestriction`, затем `deviceDidBecomeReady(withCompleteContentCatalog:)` — сессия открыта.
+- Вывод: ограничение снимается только после запроса сессии с Mac. Приложение само просит сессию, пока доступ ограничен
+  (`requestAccessIfRestricted`, не чаще раза в 10 с), и ждёт события снятия ограничения.
+
+## Каталог (тот же iPhone)
+
+- Файлов 5428, 304,34 GB; `mediaPresentation = originalAssets` принимается; `ICCameraDeviceCanDeleteOneFile` — да.
+- Превью при запросе 1024 px: 768×1024 (фото), 1024×576 (видео) — анализ идёт по превью, без скачивания оригиналов.
+- `dcimPath` найден у 4598 из 5428: у остальных сверка копии невозможна → с копией они не удаляются (failedVerification).
+  Проверить, какие это файлы (вероятно, вне `/DCIM` или с другими именами).
+- В первых 20 файлах `groupUUID`, `burstUUID`, `sidecarFiles` пусты, заполнен только `relatedUUID` (`<UUID>/L0/001`).
+  Связь Live Photo (HEIC+MOV) по этим полям пока не подтверждена — проверить на конкретном Live Photo.

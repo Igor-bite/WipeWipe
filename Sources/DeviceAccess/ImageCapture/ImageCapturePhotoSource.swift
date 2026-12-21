@@ -55,6 +55,9 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private var readyTask: Task<Void, any Error>?
     private var deviceSignal: Signal<Void>?
     private var sessionSignal: Signal<Void>?
+    private var accessSignal: Signal<Void>?
+    private var lastAccessRequest: ContinuousClock.Instant?
+    static let accessRequestInterval: Duration = .seconds(10)
     private var catalogSignal: Signal<Void>?
     private var lastCatalogProgress: (percent: Int, count: Int)?
     /// Текущие запросы к файлам (превью, загрузка, удаление): при отключении завершаются ошибкой.
@@ -95,6 +98,24 @@ public final class ImageCapturePhotoSource: PhotoSource {
     public func startBrowsing() {
         if !browser.isBrowsing { browser.start() }
         for device in browser.devices ?? [] { deviceAdded(device) }
+    }
+
+    /// Если доступ к iPhone ограничен — просит сессию (iOS снимает ограничение только после запроса с Mac
+    /// при разблокированном экране). Не чаще `accessRequestInterval`; итог приходит событиями
+    /// (`cameraDeviceDidRemoveAccessRestriction`, READY), ошибку запроса (-9943 «Please unlock») игнорируем.
+    public func requestAccessIfRestricted() {
+        guard let cam = camera else { return }
+        let now = ContinuousClock.now
+        guard shouldRequestAccess(
+            restricted: cam.isAccessRestrictedAppleDevice, hasOpenSession: cam.hasOpenSession,
+            lastRequest: lastAccessRequest, now: now, minInterval: Self.accessRequestInterval)
+        else { return }
+        lastAccessRequest = now
+        cam.delegate = relay
+        // До открытия сессии: иначе каталог придёт JPEG/H.264 вместо оригиналов.
+        cam.mediaPresentation = .originalAssets
+        catalogComplete = false
+        cam.requestOpenSession(options: nil) { @Sendable _ in }
     }
 
     public var cameraStatus: CameraStatus {
@@ -385,7 +406,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private func open() async throws {
         startBrowsing()
         let cam = try await findCamera()
-        if cam.isAccessRestrictedAppleDevice { throw DeviceError.locked }
+        if cam.isAccessRestrictedAppleDevice { try await waitForAccess(cam) }
         cam.delegate = relay
         // До чтения каталога: иначе при «Перенос на Mac: Автоматически» придут JPEG/H.264 вместо оригиналов.
         cam.mediaPresentation = .originalAssets
@@ -407,6 +428,20 @@ public final class ImageCapturePhotoSource: PhotoSource {
         try await signal.wait(period: Self.timeout) { DeviceError.notFound }
         guard let camera else { throw DeviceError.notFound }
         return camera
+    }
+
+    /// Просит доступ и ждёт `cameraDeviceDidRemoveAccessRestriction`; 30 с без снятия — `.locked`.
+    private func waitForAccess(_ cam: ICCameraDevice) async throws {
+        let signal = Signal<Void>()
+        accessSignal = signal
+        defer { accessSignal = nil }
+        lastAccessRequest = nil
+        requestAccessIfRestricted()
+        if !cam.isAccessRestrictedAppleDevice { return }
+        try await signal.wait(period: Self.timeout) { [weak self] in
+            guard let cam = self?.camera else { return DeviceError.disconnected }
+            return cam.isAccessRestrictedAppleDevice ? DeviceError.locked : nil
+        }
     }
 
     private func openSession(_ cam: ICCameraDevice) async throws {
@@ -451,6 +486,8 @@ public final class ImageCapturePhotoSource: PhotoSource {
         }
         guard matches, camera == nil else { return }
         camera = cam
+        cam.delegate = relay
+        requestAccessIfRestricted()
         deviceSignal?.finish(.success(()))
     }
 
@@ -479,6 +516,11 @@ public final class ImageCapturePhotoSource: PhotoSource {
         readyTask = nil
         sessionSignal?.finish(.failure(DeviceError.locked))
         catalogSignal?.finish(.failure(DeviceError.locked))
+    }
+
+    func accessRestrictionRemoved(_ device: ICDevice) {
+        guard device === camera else { return }
+        accessSignal?.finish(.success(()))
     }
 
     private func resetSession(error: DeviceError) {

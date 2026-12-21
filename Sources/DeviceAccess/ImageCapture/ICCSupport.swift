@@ -195,7 +195,9 @@ final class EventRelay: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegat
     nonisolated func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
         forward(device) { $0.accessRestricted($1) }
     }
-    nonisolated func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {}
+    nonisolated func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
+        forward(device) { $0.accessRestrictionRemoved($1) }
+    }
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {}
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {}
