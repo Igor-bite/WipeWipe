@@ -8,11 +8,22 @@ func normalizedDeviceID(_ s: String) -> String {
     s.replacingOccurrences(of: "-", with: "").uppercased()
 }
 
-/// `ICDevice.serialNumberString` совпадает с UDID lockdown (проверить на устройстве — docs/device-findings.md).
+/// `ICDevice.serialNumberString` совпадает с UDID lockdown.
+/// На iOS 26 ImageCaptureCore отдаёт UDID вида `XXXXXXXX-YYYY…` с отброшенными ведущими нулями частей
+/// (`00008120-01A2B3C4D5E6F7E` при UDID `00008120-001A2B3C4D5E6F7E`, docs/device-findings.md), поэтому
+/// UDID с одинаковым числом частей через «-» сравниваются по частям без ведущих нулей.
 func cameraMatches(serial: String?, udid: String) -> Bool {
     guard let serial else { return false }
     let s = normalizedDeviceID(serial)
-    return !s.isEmpty && s == normalizedDeviceID(udid)
+    guard !s.isEmpty else { return false }
+    if s == normalizedDeviceID(udid) { return true }
+    let a = serial.split(separator: "-"), b = udid.split(separator: "-")
+    guard a.count > 1, a.count == b.count else { return false }
+    func trimmed(_ part: Substring) -> String {
+        let t = part.uppercased().drop { $0 == "0" }
+        return t.isEmpty ? "0" : String(t)
+    }
+    return zip(a, b).allSatisfy { trimmed($0) == trimmed($1) }
 }
 
 /// Состояние камеры ImageCaptureCore для `DeviceSession`: нет совпавшей камеры → absent.

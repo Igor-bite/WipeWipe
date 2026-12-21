@@ -9,6 +9,16 @@ import WipeCore
     #expect(cameraMatches(serial: "abcdef0123456789abcdef0123456789abcdef01", udid: "ABCDEF0123456789ABCDEF0123456789ABCDEF01"))
 }
 
+// Реальный iPhone 14 Pro (iOS 26.6.2): ImageCaptureCore отбрасывает ведущий ноль второй части UDID.
+@Test func cameraMatchesUDIDWhenICCStripsLeadingZerosOfASegment() {
+    #expect(cameraMatches(serial: "00008120-01A2B3C4D5E6F7E", udid: "00008120-001A2B3C4D5E6F7E"))
+    #expect(cameraMatches(serial: "8120-1A2B3C4D5E6F7E", udid: "00008120-001A2B3C4D5E6F7E"))
+    // Другая вторая часть — не совпадает, даже с учётом нулей.
+    #expect(!cameraMatches(serial: "00008120-01A2B3C4D5E6F7F", udid: "00008120-001A2B3C4D5E6F7E"))
+    // Разное число частей — сравниваем только без дефисов, нули не отбрасываем.
+    #expect(!cameraMatches(serial: "0000812001A2B3C4D5E6F7E", udid: "00008120-001A2B3C4D5E6F7E"))
+}
+
 @Test func cameraDoesNotMatchOtherOrMissingSerial() {
     #expect(!cameraMatches(serial: "00008110-001A2B3C4D5E801F", udid: "00008110-001A2B3C4D5E801E"))
     #expect(!cameraMatches(serial: nil, udid: "00008110-001A2B3C4D5E801E"))
