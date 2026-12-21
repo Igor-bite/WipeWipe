@@ -42,11 +42,16 @@ extension AppModel {
     }
 
     /// Удаляет снимок выбранных приложений по одному (с записью в журнал), затем перечитывает список.
-    func uninstallApps(_ chosen: [AppInfo]) {
+    /// Только на iPhone `udid`, для которого удаление подтвердили: подключён другой — отказ.
+    func uninstallApps(_ chosen: [AppInfo], udid: String) {
         guard appOperation == nil, photoOperation == nil else { return }
-        guard let journal, let udid = deviceInfo?.udid else {
+        guard let journal else {
             appOperationResult = AppOperationResult(
                 title: "Удаление", message: appOperationsUnavailableReason ?? "iPhone не готов")
+            return
+        }
+        if let reason = RussianCopy.deviceChangedReason(confirmedUDID: udid, currentUDID: deviceInfo?.udid) {
+            appOperationResult = AppOperationResult(title: "Удаление", message: reason)
             return
         }
         let uninstaller = AppUninstaller(bridge: bridge, udid: udid, journal: journal)

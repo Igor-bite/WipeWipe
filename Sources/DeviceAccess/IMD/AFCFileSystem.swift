@@ -108,7 +108,7 @@ public actor AFCReadWrite: RemoteFileSystem {
         try core.sha256(try confineRemotePath(path, to: Self.allowedRoot))
     }
 
-    /// Только строго под "/Documents": сам корень удалять нельзя.
+    /// Только файл строго под "/Documents" (сам корень и папки удалять нельзя), нерекурсивно.
     public func remove(_ path: String) async throws {
         let confined = try confineForRemoval(path, root: Self.allowedRoot)
         try core.remove(confined)

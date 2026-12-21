@@ -129,9 +129,11 @@ final class FakeRemoteFS: RemoteFileSystem, @unchecked Sendable {
         return s.finalize()
     }
 
+    /// Как AFC: только файл, нерекурсивно; папка или отсутствующий путь — ошибка, ничего не удалено.
     func remove(_ path: String) async throws {
-        lock.withLock {
-            files = files.filter { $0.key != path && !$0.key.hasPrefix(path + "/") }
+        try lock.withLock {
+            guard files[path] != nil else { throw DeviceError.service("не файл: \(path)") }
+            files[path] = nil
             removedPaths.append(path)
         }
     }

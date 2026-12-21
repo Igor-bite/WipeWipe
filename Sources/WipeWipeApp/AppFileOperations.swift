@@ -37,23 +37,30 @@ extension AppModel {
     }
 
     /// Удаляет выбранные файлы; с копией — только прошедшие сверку. Папки остаются.
-    func deleteAppFiles(bundleID: String, nodes: [FileNode], keepCopy: Bool) {
+    /// Только на iPhone `udid`, для которого удаление подтвердили: подключён другой — отказ.
+    func deleteAppFiles(bundleID: String, nodes: [FileNode], keepCopy: Bool, udid: String) {
         let root = settings.archiveRoot
-        runAppFileOperation(bundleID: bundleID, title: "Удаление", status: "Удаляю файлы") { ops in
+        runAppFileOperation(bundleID: bundleID, title: "Удаление", status: "Удаляю файлы", confirmedUDID: udid) { ops in
             RussianCopy.deleteFilesSummary(try await ops.delete(nodes, keepCopy: keepCopy, archiveRoot: root))
         }
     }
 
     /// Одна операция за раз на всё приложение (фото и приложения тоже). Файловая система Documents
     /// открывается один раз на операцию и освобождается в её конце.
+    /// `confirmedUDID` — iPhone, для которого операцию подтвердили (удаление): подключён другой — отказ.
     private func runAppFileOperation(
-        bundleID: String, title: String, status: String,
+        bundleID: String, title: String, status: String, confirmedUDID: String? = nil,
         _ body: @escaping (AppFileOperations) async throws -> String
     ) {
         guard appOperation == nil, photoOperation == nil else { return }
         guard let journal, let udid = deviceInfo?.udid else {
             appOperationResult = AppOperationResult(
                 title: title, message: appOperationsUnavailableReason ?? "iPhone не готов")
+            return
+        }
+        if let confirmedUDID,
+           let reason = RussianCopy.deviceChangedReason(confirmedUDID: confirmedUDID, currentUDID: udid) {
+            appOperationResult = AppOperationResult(title: title, message: reason)
             return
         }
         let bridge = bridge

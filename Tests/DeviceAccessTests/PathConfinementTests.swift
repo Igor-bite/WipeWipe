@@ -1,3 +1,4 @@
+import CLibIMobileDevice
 import Testing
 import WipeCore
 @testable import DeviceAccess
@@ -32,4 +33,35 @@ func removalRejects(path: String) {
 @Test func removalAccepts() throws {
     #expect(try confineForRemoval("/Documents/a", root: "/Documents") == "/Documents/a")
     #expect(try confineForRemoval("/Documents/a/../b", root: "/Documents") == "/Documents/b")
+}
+
+// Финальное ревью (M5): из Documents удаляются только файлы, нерекурсивно; папка — ошибка, ничего не удалено.
+@Test func removeFileRefusesDirectory() {
+    var removed: [String] = []
+    #expect(throws: DeviceError.service("не файл: /Documents/a")) {
+        try AFCCore.removeFile(
+            "/Documents/a", info: { RemoteEntry(path: $0, isDirectory: true, size: 0) },
+            removePath: { removed.append($0); return AFC_E_SUCCESS })
+    }
+    #expect(removed.isEmpty)
+}
+
+@Test func removeFileRemovesExactlyThatFile() throws {
+    var removed: [String] = []
+    try AFCCore.removeFile(
+        "/Documents/a.txt", info: { RemoteEntry(path: $0, isDirectory: false, size: 3) },
+        removePath: { removed.append($0); return AFC_E_SUCCESS })
+    #expect(removed == ["/Documents/a.txt"])
+}
+
+@Test func removeFileMapsAFCErrors() {
+    #expect(throws: DeviceError.disconnected) {
+        try AFCCore.removeFile(
+            "/Documents/a.txt", info: { RemoteEntry(path: $0, isDirectory: false, size: 3) },
+            removePath: { _ in AFC_E_MUX_ERROR })
+    }
+    #expect(throws: DeviceError.disconnected) {
+        try AFCCore.removeFile(
+            "/Documents/a.txt", info: { _ in throw DeviceError.disconnected }, removePath: { _ in AFC_E_SUCCESS })
+    }
 }

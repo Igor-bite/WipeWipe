@@ -30,6 +30,13 @@ extension RussianCopy {
         return parts.joined(separator: "; ")
     }
 
+    /// Удаление подтверждено для iPhone `confirmedUDID`; если сейчас подключён другой (или никакой) —
+    /// почему удалять нельзя.
+    public static func deviceChangedReason(confirmedUDID: String, currentUDID: String?) -> String? {
+        guard let currentUDID else { return "iPhone не готов" }
+        return currentUDID == confirmedUDID ? nil : "Подключён другой iPhone — удаление отменено"
+    }
+
     /// «Удалено N приложений, не удалось M» (+ пометка об отмене).
     public static func uninstallSummary(_ r: AppUninstallReport) -> String {
         let n = r.deleted.count

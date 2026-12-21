@@ -82,8 +82,17 @@ struct AFCCore {
         return s.finalize()
     }
 
+    /// Удаляет только файл, нерекурсивно (`afc_remove_path`).
     func remove(_ path: String) throws {
-        let err = afc_remove_path_and_contents(client, path)
+        try Self.removeFile(path, info: info, removePath: { afc_remove_path(client, $0) })
+    }
+
+    /// Папка (в том числе ставшая папкой после чтения дерева) — ошибка, ничего не удаляется.
+    static func removeFile(
+        _ path: String, info: (String) throws -> RemoteEntry, removePath: (String) -> afc_error_t
+    ) throws {
+        guard !(try info(path)).isDirectory else { throw DeviceError.service("не файл: \(path)") }
+        let err = removePath(path)
         guard err == AFC_E_SUCCESS else { throw mapAFC(err) }
     }
 }

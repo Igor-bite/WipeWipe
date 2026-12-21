@@ -2,15 +2,18 @@ import AppKit
 import SwiftUI
 import WipeCore
 
-/// Снимок набора к удалению на момент нажатия «Удалить…»: лист и удаление работают только с ним.
+/// Снимок набора к удалению на момент нажатия «Удалить…»: лист и удаление работают только с ним
+/// и только на том iPhone (`udid`), для которого его показали.
 struct AppDeletionRequest: Identifiable {
     let id = UUID()
+    let udid: String
     let apps: [AppInfo]
 }
 
-/// Снимок файлов к удалению на момент нажатия «Удалить файлы…».
+/// Снимок файлов к удалению на момент нажатия «Удалить файлы…» (на iPhone `udid`).
 struct AppFilesDeletionRequest: Identifiable {
     let id = UUID()
+    let udid: String
     let bundleID: String
     let nodes: [FileNode]
     var files: [FileNode] { FileTree.files(under: nodes) }
@@ -131,7 +134,7 @@ struct AppsView: View {
                 DeletionSheet(
                     title: RussianCopy.deleteApps(count: request.apps.count, bytes: request.apps.reduce(0) { $0 + $1.totalBytes }),
                     warning: nil, keepCopy: nil, confirmDisabledReason: nil,
-                    onConfirm: { model.uninstallApps(request.apps) })
+                    onConfirm: { model.uninstallApps(request.apps, udid: request.udid) })
             }
             .sheet(item: $fileDeletion) { request in
                 let files = request.files
@@ -140,7 +143,10 @@ struct AppsView: View {
                     warning: nil, keepCopy: $keepCopy,
                     confirmDisabledReason: model.appOperationsUnavailableReason
                         ?? RussianCopy.confirmDisabledReason(keepCopy: keepCopy, archiveRoot: model.settings.archiveRoot),
-                    onConfirm: { model.deleteAppFiles(bundleID: request.bundleID, nodes: request.nodes, keepCopy: keepCopy) })
+                    onConfirm: {
+                        model.deleteAppFiles(
+                            bundleID: request.bundleID, nodes: request.nodes, keepCopy: keepCopy, udid: request.udid)
+                    })
             }
             .alert(
                 model.appOperationResult?.title ?? "",
@@ -255,7 +261,7 @@ struct AppsView: View {
         }
         ToolbarItem {
             Button {
-                deletion = AppDeletionRequest(apps: chosen)
+                if let udid = model.deviceInfo?.udid { deletion = AppDeletionRequest(udid: udid, apps: chosen) }
             } label: {
                 Label("Удалить…", systemImage: "trash")
             }
@@ -273,9 +279,9 @@ struct AppsView: View {
         }
         ToolbarItem {
             Button {
-                if let files = chosenFiles {
+                if let files = chosenFiles, let udid = model.deviceInfo?.udid {
                     keepCopy = true
-                    fileDeletion = AppFilesDeletionRequest(bundleID: files.bundleID, nodes: files.nodes)
+                    fileDeletion = AppFilesDeletionRequest(udid: udid, bundleID: files.bundleID, nodes: files.nodes)
                 }
             } label: {
                 Label("Удалить файлы…", systemImage: "trash.slash")

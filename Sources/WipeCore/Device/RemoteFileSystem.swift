@@ -23,6 +23,6 @@ public protocol ReadOnlyRemoteFileSystem: Sendable {
 }
 
 public protocol RemoteFileSystem: ReadOnlyRemoteFileSystem {
-    /// Рекурсивно для папок.
+    /// Удаляет только файл, нерекурсивно: путь-папка — ошибка, ничего не удаляется.
     func remove(_ path: String) async throws
 }

@@ -83,4 +83,12 @@ struct OperationCopyTests {
         cancelled.cancelled = true
         #expect(RussianCopy.uninstallSummary(cancelled) == "Удалено 2 приложения, не удалось 0; операция отменена")
     }
+
+    // Финальное ревью (M4): удаление приложений и файлов привязано к iPhone, для которого его подтвердили.
+    @Test func deviceChangedReason() {
+        #expect(RussianCopy.deviceChangedReason(confirmedUDID: "A", currentUDID: "A") == nil)
+        #expect(RussianCopy.deviceChangedReason(confirmedUDID: "A", currentUDID: "B")
+            == "Подключён другой iPhone — удаление отменено")
+        #expect(RussianCopy.deviceChangedReason(confirmedUDID: "A", currentUDID: nil) == "iPhone не готов")
+    }
 }
