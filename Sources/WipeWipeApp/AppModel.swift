@@ -158,8 +158,13 @@ final class AppModel {
     func start() {
         guard !started else { return }
         started = true
-        // Операции возможны только после восстановления журнала: сначала он, потом опрос iPhone.
+        // Операции возможны только после восстановления журнала и уборки остатков после аварии:
+        // сначала они, потом опрос iPhone.
+        let archiveRoot = settings.archiveRoot
         Task {
+            await Task.detached {
+                StaleTemporaries.remove(archiveRoot: archiveRoot, analysisCache: try? AppPaths.analysisCache())
+            }.value
             await reconcileJournalAtLaunch()
             session.start()
             // Реакция на смену состояния: опрос идёт в DeviceSession, поэтому следим наблюдением.

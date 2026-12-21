@@ -38,7 +38,7 @@ public struct PhotoItem: Identifiable, Hashable, Sendable {
     public let pixelWidth: Int, pixelHeight: Int
     /// Для видео.
     public let durationSeconds: Double?
-    /// Live Photo / серия / правка — общий ID.
+    /// Live Photo (HEIC + MOV) — общий ID; серии (burst) не группируются, правки — спутники AAE.
     public let groupID: String?
     public let kind: PhotoKind
 

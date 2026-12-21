@@ -79,6 +79,7 @@ extension AppModel {
                 await loadApps()
             }.value
             await refreshJournal()
+            refreshStorageInBackground()   // «свободно» и полоса обзора после операции
             appOperation = nil
             appTask = nil
             appOperationResult = AppOperationResult(title: title, message: message)

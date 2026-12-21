@@ -31,7 +31,7 @@ struct StaleTemporariesTests {
 
         StaleTemporaries.remove(archiveRoot: archive, analysisCache: cache)
 
-        #expect(try fm.contentsOfDirectory(atPath: tmp.path).isEmpty || !exists(tmp))
+        #expect(!exists(tmp))   // очищена и снята rmdir
         #expect(exists(stash))
         #expect(exists(copy))
         #expect(exists(cache))

@@ -72,6 +72,7 @@ extension AppModel {
             }
             if reloadAfter { await loadPhotos() }
             await refreshJournal()
+            refreshStorageInBackground()   // «свободно» и полоса обзора после операции
             photoOperation = nil
             photoTask = nil
             photoOperationResult = PhotoOperationResult(title: title, message: message)

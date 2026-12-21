@@ -60,6 +60,7 @@ extension AppModel {
             let report = await uninstaller.uninstall(chosen)
             await Task { await loadApps() }.value   // свежая задача: отмена не должна ломать перечитывание
             await refreshJournal()
+            refreshStorageInBackground()   // «свободно» и полоса обзора после операции
             appOperation = nil
             appTask = nil
             appOperationResult = AppOperationResult(title: "Удаление", message: RussianCopy.uninstallSummary(report))
