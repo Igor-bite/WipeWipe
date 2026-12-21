@@ -8,7 +8,8 @@ func mapICCError(_ error: any Error) -> DeviceError {
     return .service("ImageCaptureCore \(ns.domain) \(ns.code): \(ns.localizedDescription)")
 }
 
-/// Одноразовый сигнал: продолжение возобновляется ровно один раз (успех, ошибка события или таймаут).
+/// Одноразовый сигнал: продолжение возобновляется ровно один раз (успех, ошибка события, таймаут или
+/// отмена задачи).
 @MainActor
 final class Signal<T: Sendable> {
     private var continuation: CheckedContinuation<T, any Error>?
@@ -22,7 +23,12 @@ final class Signal<T: Sendable> {
     }
 
     /// Каждые `period` вызывает `onTimeout`: nil — ждать ещё период, ошибка — завершить ею.
-    func wait(period: Duration, onTimeout: @escaping @MainActor () -> (any Error)?) async throws -> T {
+    /// Отмена ожидающей задачи сразу завершает ожидание `CancellationError`, предварительно вызвав
+    /// `onCancel` (например, `Progress.cancel()` — попросить ImageCaptureCore остановить запрос).
+    func wait(
+        period: Duration, onCancel: (@MainActor () -> Void)? = nil,
+        onTimeout: @escaping @MainActor () -> (any Error)?
+    ) async throws -> T {
         let watchdog = Task { @MainActor [weak self] in
             while true {
                 try? await Task.sleep(for: period)
@@ -35,34 +41,112 @@ final class Signal<T: Sendable> {
         }
         defer { watchdog.cancel() }
         if let outcome { return try outcome.get() }
-        return try await withCheckedThrowingContinuation { continuation = $0 }
+        return try await withTaskCancellationHandler {
+            if let outcome { return try outcome.get() }
+            if Task.isCancelled { cancel(onCancel) }
+            if let outcome { return try outcome.get() }
+            return try await withCheckedThrowingContinuation { continuation = $0 }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancel(onCancel) }
+        }
+    }
+
+    private func cancel(_ onCancel: (@MainActor () -> Void)?) {
+        guard outcome == nil else { return }
+        onCancel?()
+        finish(.failure(CancellationError()))
     }
 }
 
-/// Счётчик простоя для ожиданий с прогрессом (`Progress.completedUnitCount`).
-@MainActor
-final class IdleWatch {
-    private let progress: Progress?
-    private let maxIdlePeriodsWithoutProgress: Int
-    private var last: Int64?
-    private var idlePeriods = 0
+/// Замер передачи: `Progress.completedUnitCount` и байты на диске в папке загрузки (nil — следить не за чем).
+struct TransferSample: Equatable, Sendable {
+    var completedUnits: Int64?
+    var bytesOnDisk: Int64?
+}
 
-    init(progress: Progress?, maxIdlePeriodsWithoutProgress: Int) {
+/// Правило зависания долгой передачи. Гранулярность `Progress` у ImageCaptureCore не проверена (может
+/// считать файлы, а не байты, и стоять на 0 всё время загрузки многогигабайтного видео), поэтому
+/// прогрессом считается рост **любого** из сигналов — `completedUnitCount` или размера файлов на диске.
+/// Зависло — `limit` без роста обоих; если сигналов нет совсем (удаление без `Progress`) — `limitWithoutSignals`.
+struct StallDetector {
+    let limit: Duration
+    let limitWithoutSignals: Duration
+    private var best: TransferSample?
+    private var idle: Duration = .zero
+
+    init(limit: Duration, limitWithoutSignals: Duration) {
+        self.limit = limit
+        self.limitWithoutSignals = limitWithoutSignals
+    }
+
+    /// Новый замер через `elapsed` после предыдущего; true — передача зависла.
+    mutating func observe(_ sample: TransferSample, after elapsed: Duration) -> Bool {
+        if advanced(sample) {
+            idle = .zero
+        } else {
+            idle += elapsed
+        }
+        best = TransferSample(
+            completedUnits: Self.maxOf(best?.completedUnits, sample.completedUnits),
+            bytesOnDisk: Self.maxOf(best?.bytesOnDisk, sample.bytesOnDisk))
+        let hasSignals = best?.completedUnits != nil || best?.bytesOnDisk != nil
+        return idle >= (hasSignals ? limit : limitWithoutSignals)
+    }
+
+    /// Рост — новый максимум хотя бы одного сигнала (уменьшение файла прогрессом не считается).
+    private func advanced(_ s: TransferSample) -> Bool {
+        func grew(_ old: Int64?, _ new: Int64?) -> Bool {
+            guard let new else { return false }
+            guard let old else { return true }
+            return new > old
+        }
+        return grew(best?.completedUnits, s.completedUnits) || grew(best?.bytesOnDisk, s.bytesOnDisk)
+    }
+
+    private static func maxOf(_ a: Int64?, _ b: Int64?) -> Int64? {
+        switch (a, b) {
+        case let (a?, b?): max(a, b)
+        default: a ?? b
+        }
+    }
+}
+
+/// Сколько байт занимают все файлы в `directory` (вложенные и скрытые — временные файлы загрузки тоже);
+/// по символическим ссылкам не ходит. nil — папки нет.
+func directoryBytes(_ directory: URL) -> Int64? {
+    let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue,
+          let e = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: keys)
+    else { return nil }
+    var total: Int64 = 0
+    for case let url as URL in e {
+        guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+        total += Int64(max(v.totalFileAllocatedSize ?? 0, v.fileSize ?? 0))
+    }
+    return total
+}
+
+/// Наблюдатель долгого запроса (загрузка, удаление): его `Progress` и папка загрузки → `StallDetector`.
+@MainActor
+final class StallWatch {
+    private let progress: Progress?
+    private let directory: URL?
+    private var detector: StallDetector
+
+    init(progress: Progress?, directory: URL?, limit: Duration, limitWithoutSignals: Duration) {
         self.progress = progress
-        self.maxIdlePeriodsWithoutProgress = maxIdlePeriodsWithoutProgress
+        self.directory = directory
+        detector = StallDetector(limit: limit, limitWithoutSignals: limitWithoutSignals)
     }
 
     func cancel() { progress?.cancel() }
 
-    /// true — за прошедший период не было прогресса (или, без `Progress`, исчерпан лимит периодов).
-    func stalled() -> Bool {
-        guard let progress else {
-            idlePeriods += 1
-            return idlePeriods >= maxIdlePeriodsWithoutProgress
-        }
-        let now = progress.completedUnitCount
-        defer { last = now }
-        return last == now
+    /// Очередной замер через `elapsed`; true — зависло.
+    func stalled(after elapsed: Duration) -> Bool {
+        detector.observe(
+            TransferSample(completedUnits: progress?.completedUnitCount, bytesOnDisk: directory.flatMap(directoryBytes)),
+            after: elapsed)
     }
 }
 

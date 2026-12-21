@@ -39,10 +39,14 @@ public final class ImageCapturePhotoSource: PhotoSource {
     public nonisolated let deletionMode: DeletionMode
     private let udid: String
     private let media: any ReadOnlyRemoteFileSystem
-    /// Ожидание камеры, сессии и превью; для каталога, загрузки и удаления — максимум без прогресса.
+    /// Ожидание камеры, сессии и превью; для каталога — максимум без прогресса.
     static let timeout: Duration = .seconds(30)
-    /// Загрузка/удаление без `Progress`: сколько периодов `timeout` ждать (10 мин).
-    static let periodsWithoutProgress = 20
+    /// Загрузка/удаление: как часто проверять, растёт ли передача.
+    static let stallPoll: Duration = .seconds(5)
+    /// Загрузка/удаление: зависло, если столько не растут ни `Progress`, ни файлы в папке загрузки.
+    static let stallLimit: Duration = .seconds(60)
+    /// Удаление без `Progress` (следить не за чем): максимум ожидания.
+    static let stallLimitWithoutSignals: Duration = .seconds(600)
 
     private let browser = ICDeviceBrowser()
     private let relay = EventRelay()
@@ -153,7 +157,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
             throw DeviceError.service("камера не поддерживает удаление файлов")
         }
         let files = targets.flatMap { [$0.file] + $0.attachments }
-        let deleted: DeletedFiles = try await perform("удаление", watch: .progress) { signal in
+        let deleted: DeletedFiles = try await perform("удаление", watch: .transfer(downloadsTo: nil)) { signal in
             cam.requestDeleteFiles(
                 files,
                 deleteFailed: { @Sendable _ in },
@@ -248,12 +252,14 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private enum Watch {
         /// Ошибка после одного `timeout`.
         case fixed
-        /// Ошибка после `timeout` без роста `Progress.completedUnitCount`.
-        case progress
+        /// Ошибка после `stallLimit` без роста `Progress.completedUnitCount` и байт в папке `downloadsTo`
+        /// (`StallDetector`; без обоих сигналов — `stallLimitWithoutSignals`).
+        case transfer(downloadsTo: URL?)
     }
 
     /// `start` запускает запрос и возвращает его `Progress` (если есть); колбэк запроса завершает `signal`.
-    /// Ожидание прерывается отключением камеры (`resetSession`) и таймаутом.
+    /// Ожидание прерывается отключением камеры (`resetSession`), таймаутом и отменой задачи (запрос
+    /// ImageCaptureCore при этом просится остановиться через `Progress.cancel()`).
     private func perform<T: Sendable>(
         _ what: String, watch: Watch, start: (Signal<T>) -> Progress?
     ) async throws -> T {
@@ -262,13 +268,25 @@ public final class ImageCapturePhotoSource: PhotoSource {
         let id = ObjectIdentifier(signal)
         pendingOps[id] = { [weak signal] error in signal?.finish(.failure(error)) }
         defer { pendingOps[id] = nil }
-        let idle = IdleWatch(progress: start(signal), maxIdlePeriodsWithoutProgress: Self.periodsWithoutProgress)
-        return try await signal.wait(period: Self.timeout) { [weak self] in
-            if case .progress = watch, self?.camera != nil, !idle.stalled() { return nil }
-            idle.cancel()  // бросаем запрос — просим ImageCaptureCore его остановить
+        let progress = start(signal)
+        let period: Duration
+        let directory: URL?
+        let stuck: String
+        switch watch {
+        case .fixed:
+            (period, directory, stuck) = (Self.timeout, nil, "не отвечает 30 с")
+        case .transfer(let dir):
+            (period, directory, stuck) = (Self.stallPoll, dir, "не продвигается 60 с")
+        }
+        let stall = StallWatch(
+            progress: progress, directory: directory,
+            limit: Self.stallLimit, limitWithoutSignals: Self.stallLimitWithoutSignals)
+        return try await signal.wait(period: period, onCancel: { stall.cancel() }) { [weak self] in
+            if case .transfer = watch, self?.camera != nil, !stall.stalled(after: period) { return nil }
+            stall.cancel()  // бросаем запрос — просим ImageCaptureCore его остановить
             guard let cam = self?.camera else { return DeviceError.disconnected }
             return cam.isAccessRestrictedAppleDevice
-                ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) не отвечает 30 с")
+                ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) \(stuck)")
         }
     }
 
@@ -326,7 +344,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private func requestDownload(_ file: ICCameraFile, to directory: URL, saveAs: String? = nil) async throws -> URL {
         var options: [ICDownloadOption: Any] = [.downloadsDirectoryURL: directory, .overwrite: false]
         if let saveAs { options[.saveAsFilename] = saveAs }
-        let saved: String = try await perform("загрузка \(file.name ?? "?")", watch: .progress) { signal in
+        let saved: String = try await perform("загрузка \(file.name ?? "?")", watch: .transfer(downloadsTo: directory)) { signal in
             file.requestDownload(options: options) { @Sendable name, error in
                 let r: Result<String, any Error> = error.map { .failure(mapICCError($0)) }
                     ?? name.map { .success($0) } ?? .failure(DeviceError.service("загрузка без имени файла"))
