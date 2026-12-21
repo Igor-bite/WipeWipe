@@ -41,7 +41,7 @@ extension AppModel {
         }
     }
 
-    /// Сводка + где лежат неразложенные спутники, если журнал не прочитался.
+    /// Сводка + где лежат неразложенные спутники, если их не удалось разложить рядом с копиями.
     private static func summary(_ text: String, _ r: PhotoOperationReport) -> String {
         r.unplacedAttachments.map { "\(text)\n\(RussianCopy.attachmentsNotPlaced(at: $0))" } ?? text
     }

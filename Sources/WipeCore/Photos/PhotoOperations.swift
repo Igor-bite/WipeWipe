@@ -38,6 +38,7 @@ public final class PhotoDeleteAdapter: Sendable {
     private let stash = Mutex<[String: [URL]]>([:])
 
     static let noteAttachmentsFailed = "спутники не перенесены: "
+    static let noteAttachmentsSavedIn = "; сохранены в "
 
     public init(
         source: any PhotoSource, media: any ReadOnlyRemoteFileSystem, itemsByID: [String: PhotoItem],
@@ -117,11 +118,12 @@ public final class PhotoDeleteAdapter: Sendable {
     static func freeSpace(at url: URL) throws -> Int64 { try archiveFreeSpace(at: url) }
 
     /// После конвейера: спутники каждого элемента, у которого в журнале (записи с id > `afterID`) есть копия,
-    /// ставятся рядом с ней; сбой — заметка в той же записи (исход не меняется). Остальные (копии нет —
-    /// фото осталось на iPhone) удаляются вместе с тайником.
+    /// ставятся рядом с ней. Остальные (копии нет — фото осталось на iPhone) удаляются вместе с тайником.
     ///
-    /// Журнал не прочитался — тайник не удаляется (для уже удалённых с iPhone фото это единственная копия
-    /// правок): он переносится в `rescueDirectory`, а если и это не вышло — остаётся на месте.
+    /// Спутник, который не удалось поставить к копии, не удаляется никогда (фото с iPhone может быть уже
+    /// удалено, и это единственная копия правок): он переносится в `rescueDirectory`, а если и это не вышло —
+    /// остаётся в тайнике; в запись журнала (исход не меняется) пишется заметка со сбоем и тем, где файл.
+    /// Журнал не прочитался — так же: весь тайник переносится в `rescueDirectory` или остаётся на месте.
     /// Возвращает, где лежат неразложенные спутники (nil — всё разложено или раскладывать нечего).
     @discardableResult
     public func placeAttachments(
@@ -150,21 +152,55 @@ public final class PhotoDeleteAdapter: Sendable {
                 return stashDirectory
             }
         }
-        defer { removeStash() }
 
         var latest: [String: JournalEntry] = [:]
         for e in entries {
             guard let id = e.id, id > afterID, e.copyPath != nil, taken[e.identifier] != nil else { continue }
             if (latest[e.identifier]?.id ?? .min) < id { latest[e.identifier] = e }
         }
+        var unplaced: [(entry: JournalEntry, failures: [String])] = []
+        var unplacedFiles: [URL] = []
         for (identifier, entry) in latest {
-            guard let copyPath = entry.copyPath, let id = entry.id, let files = taken[identifier] else { continue }
-            let failures = AttachmentPlacement.place(files, nextTo: URL(filePath: copyPath)).failures
-            guard !failures.isEmpty else { continue }
+            guard let copyPath = entry.copyPath, let files = taken[identifier] else { continue }
+            let result = AttachmentPlacement.place(files, nextTo: URL(filePath: copyPath))
+            guard !result.failures.isEmpty else { continue }
+            unplaced.append((entry, result.failures))
+            unplacedFiles += result.unplaced.filter { fm.fileExists(atPath: $0.path) }
+        }
+        guard !unplaced.isEmpty else {
+            removeStash()
+            return nil
+        }
+        let location = rescue(unplacedFiles, to: rescueDirectory) ? rescueDirectory : stashDirectory
+        for (entry, failures) in unplaced {
+            guard let id = entry.id else { continue }
             let note = Self.noteAttachmentsFailed + failures.joined(separator: "; ")
+                + Self.noteAttachmentsSavedIn + location.path
             try? journal.update(id: id, outcome: entry.outcome, note: entry.note.map { "\($0); \(note)" } ?? note)
         }
-        return nil
+        if location == rescueDirectory { removeStash() }
+        return location
+    }
+
+    /// Переносит файлы тайника (`<тайник>/<UUID>/<имя>`) в `<rescue>/<UUID>/<имя>`. Сбой — уже перенесённые
+    /// по возможности возвращаются, результат false (тайник остаётся на месте).
+    private func rescue(_ files: [URL], to rescueDirectory: URL) -> Bool {
+        let fm = FileManager.default
+        var moved: [(from: URL, to: URL)] = []
+        do {
+            for file in files {
+                let dir = rescueDirectory.appending(
+                    path: file.deletingLastPathComponent().lastPathComponent, directoryHint: .isDirectory)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = ArchiveLayout.uniqued(dir.appending(path: file.lastPathComponent), fileManager: fm)
+                try fm.moveItem(at: file, to: dest)
+                moved.append((file, dest))
+            }
+            return true
+        } catch {
+            for m in moved { try? fm.moveItem(at: m.to, to: m.from) }
+            return false
+        }
     }
 
     /// Тайник и (если пуст) его общий родитель: rmdir не удаляет чужой непустой каталог.
@@ -179,7 +215,8 @@ public final class PhotoDeleteAdapter: Sendable {
 @dynamicMemberLookup
 public struct PhotoOperationReport: Sendable, Equatable {
     public var pipeline: PipelineReport
-    /// Спутники AAE/XMP, которые не удалось разложить рядом с копиями (журнал не прочитался): где они лежат.
+    /// Спутники AAE/XMP, которые не удалось разложить рядом с копиями (журнал не прочитался, папки копии нет,
+    /// нет прав…): где они лежат.
     public var unplacedAttachments: URL?
 
     public init(pipeline: PipelineReport, unplacedAttachments: URL? = nil) {

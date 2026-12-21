@@ -7,6 +7,8 @@ public enum AttachmentPlacement {
         public var placed: [URL] = []
         /// Описания сбоев (по одному на спутник) — для заметки в журнале.
         public var failures: [String] = []
+        /// Спутники, которые не удалось поставить к копии (остались на прежнем месте).
+        public var unplaced: [URL] = []
     }
 
     /// Перемещает `attachments` к `copy`. Одинаковый файл, уже лежащий на нужном месте, не дублируется
@@ -29,6 +31,7 @@ public enum AttachmentPlacement {
                 result.placed.append(destination)
             } catch {
                 result.failures.append("\(attachment.lastPathComponent): \(error.localizedDescription)")
+                result.unplaced.append(attachment)
             }
         }
         return result

@@ -201,7 +201,7 @@ struct PhotoOperationsTests {
         #expect(FileManager.default.fileExists(atPath: root.path))
     }
 
-    @Test func attachmentPlacementFailureBecomesJournalNote() async throws {
+    @Test func attachmentPlacementFailureRescuesAttachmentAndNotesWhere() async throws {
         let p = photo("IMG_0001.HEIC", "MAIN")
         let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
         let stash = env.root.appending(path: "stash")
@@ -215,14 +215,68 @@ struct PhotoOperationsTests {
         // Копия «лежит» в несуществующей папке — спутник поставить некуда.
         let entry = try env.journal.insert(.fixture(
             identifier: item.identifier, copyPath: env.root.appending(path: "gone/IMG_0001.HEIC").path,
-            outcome: .exportedOnly, note: "был"))
-        let rescued = adapter.placeAttachments(
-            journal: env.journal, afterID: 0, rescueDirectory: env.root.appending(path: "rescue"))
-        #expect(rescued == nil)
+            outcome: .pendingRecentlyDeleted, note: "был"))
+        let rescue = env.root.appending(path: "rescue")
+        let rescued = try #require(adapter.placeAttachments(
+            journal: env.journal, afterID: 0, rescueDirectory: rescue))
+        #expect(rescued == rescue)
+        // Спутник не потерян: он в папке спасения.
+        let files = try FileManager.default.subpathsOfDirectory(atPath: rescue.path)
+        let aae = try #require(files.first { $0.hasSuffix("IMG_0001.AAE") })
+        #expect(env.text(rescue.appending(path: aae)) == "EDIT")
         let saved = try #require(try env.journal.all().first { $0.id == entry.id })
-        #expect(saved.outcome == .exportedOnly)
+        #expect(saved.outcome == .pendingRecentlyDeleted)
         #expect(saved.note?.hasPrefix("был; спутники не перенесены: ") == true)
+        #expect(saved.note?.contains(rescue.path) == true)
         #expect(!FileManager.default.fileExists(atPath: stash.path))
+    }
+
+    @Test func attachmentPlacementAndRescueFailureKeepsStash() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]])
+        let stash = env.root.appending(path: "stash")
+        let adapter = PhotoDeleteAdapter(
+            source: env.source, media: env.media, itemsByID: [p.0.key.description: p.0], stashDirectory: stash)
+        let item = deletable(p.0, archiveRoot: env.root)
+        let tmp = env.root.appending(path: "tmp/x.HEIC")
+        try FileManager.default.createDirectory(at: tmp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await adapter.operations.download(item, tmp)
+        let entry = try env.journal.insert(.fixture(
+            identifier: item.identifier, copyPath: env.root.appending(path: "gone/IMG_0001.HEIC").path,
+            outcome: .pendingRecentlyDeleted))
+        // Папку спасения создать нельзя: на её месте — обычный файл.
+        let blocked = env.root.appending(path: "blocked")
+        try Data("x".utf8).write(to: blocked)
+        let rescued = adapter.placeAttachments(
+            journal: env.journal, afterID: 0, rescueDirectory: blocked.appending(path: "r"))
+        #expect(rescued == stash)
+        let files = try FileManager.default.subpathsOfDirectory(atPath: stash.path)
+        let aae = try #require(files.first { $0.hasSuffix("IMG_0001.AAE") })
+        #expect(env.text(stash.appending(path: aae)) == "EDIT")
+        let saved = try #require(try env.journal.all().first { $0.id == entry.id })
+        #expect(saved.note?.contains(stash.path) == true)
+    }
+
+    @Test func deletedPhotoAttachmentSurvivesPlacementFailureEndToEnd() async throws {
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let calls = Mutex(0)
+        let copyDir = Mutex<URL?>(nil)
+        // Перед раскладкой спутников папку копии убрали (например, пользователь в Finder).
+        let env = PhotoEnv([p], attachments: [p.0.key: ["IMG_0001.AAE": "EDIT"]], readEntries: { journal in
+            let n = calls.withLock { $0 += 1; return $0 }
+            if n > 1, let dir = copyDir.withLock({ $0 }) { try? FileManager.default.removeItem(at: dir) }
+            return try journal.all()
+        })
+        copyDir.withLock { $0 = env.archived(p.0).deletingLastPathComponent() }
+        let r = try await env.ops.delete([p.0], catalog: env.catalog, keepCopy: true, archiveRoot: env.root)
+        #expect(r.deleted == [p.0.key.description])
+        #expect(env.source.remaining.isEmpty)
+        let rescued = try #require(r.unplacedAttachments)
+        #expect(rescued.path.contains("/Фото/_спутники/"))
+        let files = try FileManager.default.subpathsOfDirectory(atPath: rescued.path)
+        let aae = try #require(files.first { $0.hasSuffix("IMG_0001.AAE") })
+        #expect(env.text(rescued.appending(path: aae)) == "EDIT")
+        #expect(!FileManager.default.fileExists(atPath: env.root.appending(path: ".wipewipe-attachments").path))
     }
 
     // MARK: - Review r1

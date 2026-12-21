@@ -78,7 +78,7 @@ extension RussianCopy {
     }
 
     public static func attachmentsNotPlaced(at url: URL) -> String {
-        "Спутники AAE/XMP не разложены рядом с копиями (журнал не прочитан) — они в \(url.path)"
+        "Спутники AAE/XMP не разложены рядом с копиями — они в \(url.path)"
     }
 
     /// «N фото, X»
