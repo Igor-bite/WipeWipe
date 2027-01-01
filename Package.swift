@@ -25,9 +25,12 @@ let package = Package(
             name: "DeviceAccess",
             dependencies: ["WipeCore", "CLibIMobileDevice"]
         ),
+        // Единственное место с сетевым кодом: обновление из GitHub Releases (Scripts/check-no-network.sh).
+        .target(name: "AppUpdate"),
         .executableTarget(name: "wipe-probe", dependencies: ["DeviceAccess"]),
-        .executableTarget(name: "WipeWipeApp", dependencies: ["WipeCore", "DeviceAccess"]),
+        .executableTarget(name: "WipeWipeApp", dependencies: ["WipeCore", "DeviceAccess", "AppUpdate"]),
         .testTarget(name: "WipeCoreTests", dependencies: ["WipeCore"]),
+        .testTarget(name: "AppUpdateTests", dependencies: ["AppUpdate"]),
         .testTarget(name: "DeviceAccessTests", dependencies: ["DeviceAccess", "CLibIMobileDevice"]),
     ],
     swiftLanguageModes: [.v6]

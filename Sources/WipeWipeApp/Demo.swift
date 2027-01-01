@@ -27,7 +27,7 @@ enum Demo {
         }
         return AppModel(
             bridge: DemoBridge(udid: udid, phone: phone), defaults: defaults, supportBase: base,
-            backends: [udid: AppModel.PhotoBackend(source: phone, media: phone, camera: nil)])
+            backends: [udid: AppModel.PhotoBackend(source: phone, media: phone, camera: nil)], updatesItself: false)
     }
 
     /// 260 фото: обычные, Live Photo с видео, видео; часть — без пути в DCIM, как на настоящем iPhone.

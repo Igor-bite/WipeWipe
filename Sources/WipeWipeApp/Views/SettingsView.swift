@@ -24,6 +24,7 @@ struct SettingsView: View {
             }
             TextField("Порог „большое видео“, МБ", value: megabytes, format: .number)
                 .frame(maxWidth: 320)
+            if let updates = model.updates { UpdateSettings(updates: updates) }
         }
         .formStyle(.grouped)
         .frame(width: 520)

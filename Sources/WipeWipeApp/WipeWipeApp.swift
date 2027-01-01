@@ -10,6 +10,7 @@ struct WipeWipeApp: App {
         #if DEBUG
         if ProcessInfo.processInfo.environment["WIPEWIPE_DEMO"] != nil { return Demo.makeModel() }
         #endif
+        LegacySettings.migrate()
         return AppModel()
     }
 
@@ -33,6 +34,7 @@ struct RootView: View {
             SidebarView(selection: $model.selection, findings: model.analysis.findings)
         } detail: {
             detail
+                .safeAreaInset(edge: .top, spacing: 0) { if let updates = model.updates { UpdateBanner(updates: updates) } }
         }
         // Каталог (а за ним анализ) грузится, как только камера iPhone готова, на любом экране.
         .task(id: model.photosLoadTrigger) { await model.loadPhotosIfNeeded() }

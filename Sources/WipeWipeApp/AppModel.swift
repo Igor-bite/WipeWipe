@@ -1,4 +1,5 @@
 import AppKit
+import AppUpdate
 import DeviceAccess
 import Foundation
 import Observation
@@ -111,6 +112,8 @@ final class AppModel {
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
     /// Анализ фото и находки; без индекса (`index.sqlite` не открылся) — недоступен, остальное работает.
     let analysis: AnalysisRunner
+    /// Обновление самого приложения; nil — в демо.
+    let updates: UpdateModel?
     /// Подборка к удалению из находок.
     let basket = DeletionBasket()
     @ObservationIgnored var photoTask: Task<Void, Never>?
@@ -126,7 +129,7 @@ final class AppModel {
     /// `supportBase` — где лежат журнал и индекс (nil — обычное место); `backends` — готовые источники фото.
     init(
         bridge: any DeviceBridging = IMDBridge(), defaults: UserDefaults = .standard, supportBase: URL? = nil,
-        backends: [String: PhotoBackend] = [:]
+        backends: [String: PhotoBackend] = [:], updatesItself: Bool = true
     ) {
         self.bridge = bridge
         self.defaults = defaults
@@ -166,6 +169,8 @@ final class AppModel {
             }
             return try await limiter.run { try await source.analysisImage(for: item, maxPixel: maxPixel) }
         }
+        updates = updatesItself
+            ? .live(defaults: defaults, isAppBusy: { box.model?.isBusy ?? false }, terminate: { NSApp.terminate(nil) }) : nil
         session = DeviceSession(bridge: bridge, cameraStatus: { udid in box.model?.cameraStatus(for: udid) ?? .absent })
         box.model = self
         analysis.onFindings = { [basket] in basket.apply(findings: $0) }
@@ -197,6 +202,10 @@ final class AppModel {
         // сначала они, потом опрос iPhone.
         let archiveRoot = settings.archiveRoot, cacheBase = supportBase
         observeFolders()
+        if let updates {
+            UpdateFiles.removeStale()
+            updates.startSchedule()
+        }
         if archiveRoot != nil {
             // Папка может быть на зависшем сетевом диске: iPhone её не ждёт, ждёт только копирование.
             archiveCleaning = true

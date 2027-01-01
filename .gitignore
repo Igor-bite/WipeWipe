@@ -4,3 +4,4 @@
 build/
 Vendor/build/
 .DS_Store
+dist/

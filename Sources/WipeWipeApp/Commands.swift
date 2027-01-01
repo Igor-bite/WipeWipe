@@ -18,6 +18,7 @@ struct AppCommands: Commands {
     let model: AppModel
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) { MenuItems(model: model, part: .app) }
         CommandGroup(replacing: .newItem) { MenuItems(model: model, part: .file) }
         CommandGroup(after: .pasteboard) { MenuItems(model: model, part: .edit) }
         CommandGroup(before: .sidebar) { MenuItems(model: model, part: .view) }
@@ -27,11 +28,12 @@ struct AppCommands: Commands {
 
 /// Пункты одного меню; доступность каждого — по состоянию модели и открытого экрана.
 private struct MenuItems: View {
-    enum Part { case file, edit, view, phone }
+    enum Part { case app, file, edit, view, phone }
 
     let model: AppModel
     let part: Part
     @FocusedValue(\.deleteAction) private var delete
+    @Environment(\.openSettings) private var openSettings
 
     private var state: PhotosState { model.photosState }
     private var hasDevice: Bool { model.session.state.message == nil }
@@ -42,6 +44,14 @@ private struct MenuItems: View {
 
     var body: some View {
         switch part {
+        case .app:
+            if let updates = model.updates {
+                Button("Проверить обновления…") {
+                    openSettings()
+                    Task { await updates.check(userInitiated: true) }
+                }
+                .disabled(updates.isWorking || updates.currentVersion == nil)
+            }
         case .file: file
         case .edit: edit
         case .view: view
