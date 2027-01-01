@@ -14,7 +14,6 @@ cask "wipewipe" do
 
   # WipeWipe updates itself: plain `brew upgrade` leaves it alone.
   auto_updates true
-
   depends_on arch: :arm64
   depends_on macos: :tahoe
 
