@@ -22,6 +22,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$LIBS" "$LICENSES"
 cp "$BIN_DIR/WipeWipeApp" "$EXE"
 cp Resources/Info.plist "$PLIST"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 
 # --- Библиотеки: рекурсивно всё, что берётся из Homebrew ---------------------
 brew_deps() { otool -L "$1" | awk 'NR > 1 && $1 ~ /^\/opt\/homebrew\// { print $1 }'; }

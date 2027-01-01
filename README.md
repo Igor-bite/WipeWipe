@@ -36,6 +36,12 @@ Scripts/build-app.sh
 
 Экраны можно посмотреть без iPhone: `WIPEWIPE_DEMO=1 swift run WipeWipeApp`. Выпуск версии — `Scripts/release.sh`.
 
+Иконку рисует `swift Scripts/make-icon.swift`.
+
+## Лицензия
+
+[MIT](LICENSE).
+
 ## Сторонние библиотеки
 
 Внутри приложения лежат [libimobiledevice](https://libimobiledevice.org), libplist, libusbmuxd, libimobiledevice-glue (LGPL-2.1) и OpenSSL (Apache-2.0) из Homebrew — отдельными файлами в `Contents/Frameworks`. Тексты лицензий — в `Contents/Resources/Licenses`. Для базы данных используется [GRDB](https://github.com/groue/GRDB.swift) (MIT).
