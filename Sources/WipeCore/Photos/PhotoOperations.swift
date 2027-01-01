@@ -55,7 +55,36 @@ public final class PhotoDeleteAdapter: Sendable {
             download: { [self] in try await download($0, to: $1) },
             remoteSHA256: { [self] in try await remoteSHA256($0) },
             delete: { [self] in try await delete($0) },
-            freeSpace: { try Self.freeSpace(at: $0) })
+            freeSpace: { try Self.freeSpace(at: $0) },
+            verifyExport: { [self] in try await verifyExport($0, copy: $1) })
+    }
+
+    /// Быстрая сверка выгрузки: три куска с iPhone против копии. Куски не прочитались или не сошлись, а путь
+    /// в DCIM известен — решает полный SHA-256; пути нет — известен только размер.
+    private func verifyExport(_ item: DeletableItem, copy: URL) async throws -> ExportVerification {
+        let photo = try photo(item)
+        var readable = true
+        var same = true
+        for range in FileSampling.ranges(size: photo.key.size) {
+            let local = try FileSampling.read(copy, range)
+            do {
+                let remote = try await source.read(
+                    photo, offset: range.lowerBound, length: Int(range.upperBound - range.lowerBound))
+                same = remote == local
+            } catch {
+                if stopsEverything(error) { throw error }
+                readable = false
+            }
+            if !readable || !same { break }
+        }
+        if readable && same { return .verified }
+        guard let path = photo.dcimPath else { return readable ? .mismatch("куски файла не совпали") : .sizeOnly }
+        do {
+            return try await media.sha256(path) == Hashing.sha256(fileAt: copy) ? .verified : .mismatch("SHA-256 не совпал")
+        } catch {
+            if stopsEverything(error) { throw error }
+            return readable ? .mismatch("куски файла не совпали") : .sizeOnly
+        }
     }
 
     private func photo(_ item: DeletableItem) throws -> PhotoItem {
@@ -247,20 +276,23 @@ public struct PhotoOperations: Sendable {
         self.readEntries = readEntries ?? { try journal.all() }
     }
 
-    public func export(_ selection: [PhotoItem], catalog: [PhotoItem], archiveRoot: URL) async throws -> PhotoOperationReport {
+    public func export(
+        _ selection: [PhotoItem], catalog: [PhotoItem], archiveRoot: URL, onProgress: PipelineProgressHandler? = nil
+    ) async throws -> PhotoOperationReport {
         try await run(selection, catalog: catalog, archiveRoot: archiveRoot) { pipeline, items in
-            try await pipeline.export(items, archiveRoot: archiveRoot)
+            try await pipeline.export(items, archiveRoot: archiveRoot, onProgress: onProgress)
         }
     }
 
     /// Без копии папка архива не нужна (пути копий тогда не используются).
     public func delete(
-        _ selection: [PhotoItem], catalog: [PhotoItem], keepCopy: Bool, archiveRoot: URL?
+        _ selection: [PhotoItem], catalog: [PhotoItem], keepCopy: Bool, archiveRoot: URL?,
+        onProgress: PipelineProgressHandler? = nil
     ) async throws -> PhotoOperationReport {
         if keepCopy, archiveRoot == nil { throw PhotoOperationError.noArchiveRoot }
         let root = archiveRoot ?? FileManager.default.temporaryDirectory
         return try await run(selection, catalog: catalog, archiveRoot: root) { pipeline, items in
-            try await pipeline.delete(items, keepCopy: keepCopy, archiveRoot: root)
+            try await pipeline.delete(items, keepCopy: keepCopy, archiveRoot: root, onProgress: onProgress)
         }
     }
 

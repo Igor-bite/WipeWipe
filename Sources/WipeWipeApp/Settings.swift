@@ -1,16 +1,16 @@
 import AppKit
 import Foundation
 
-/// Выбор папки архива через NSOpenPanel (только папки).
+/// Выбор папки через NSOpenPanel.
 @MainActor
-func chooseArchiveFolder(startingAt current: URL?) -> URL? {
+func chooseFolder(startingAt current: URL?, message: String) -> URL? {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.canCreateDirectories = true
     panel.allowsMultipleSelection = false
     panel.prompt = "Выбрать"
-    panel.message = "Папка для архива фото и файлов с iPhone"
+    panel.message = message
     panel.directoryURL = current
     return panel.runModal() == .OK ? panel.url : nil
 }

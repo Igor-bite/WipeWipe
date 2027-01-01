@@ -1,3 +1,4 @@
+import AppKit
 import DeviceAccess
 import Foundation
 import Observation
@@ -39,14 +40,17 @@ enum SidebarItem: Hashable {
 @MainActor @Observable
 final class AppModel {
     let session: DeviceSession
-    let bridge: IMDBridge
+    let bridge: any DeviceBridging
     /// nil, если журнал не открылся (см. `journalError`): приложение остаётся пригодным для просмотра.
     let journal: JournalStore?
     private(set) var journalError: String?
     var settings: AppSettings {
         didSet {
-            settings.save()
+            settings.save(to: defaults)
             analysis.setLargeVideoBytes(settings.largeVideoBytes)
+            if settings.archiveRoot != oldValue.archiveRoot || settings.checkFolders != oldValue.checkFolders {
+                refreshFolders()
+            }
         }
     }
     var storage: StorageInfo?
@@ -65,6 +69,8 @@ final class AppModel {
     var photosError: String?
     /// Название идущей операции над фото (одна за раз); nil — свободно.
     var photoOperation: String?
+    /// Ход копирования в идущей операции; nil — копирования нет.
+    var photoProgress: PipelineProgress?
     /// Сводка последней операции (показывается alert'ом).
     var photoOperationResult: PhotoOperationResult?
 
@@ -84,6 +90,25 @@ final class AppModel {
 
     /// Превью сетки: кэш в памяти + не больше 4 запросов к iPhone одновременно (общий лимит с анализом).
     @ObservationIgnored let thumbnails: ThumbnailLoader
+    /// Экран «Фото → Все»: фильтр, выделение, просмотр.
+    let photosState = PhotosState()
+    /// Сверка с диском: что уже скачано.
+    let compare = CompareRunner()
+    /// Папка, куда скачивать, и дополнительные папки проверки — как они есть на дисках сейчас.
+    private(set) var destination: FolderStatus?
+    private(set) var extraCheckFolders: [FolderStatus] = []
+    /// Идёт уборка остатков прошлого копирования в папке назначения: новое копирование подождёт.
+    private(set) var archiveCleaning = false
+    /// Растёт, когда на iPhone появились фото, которых не было в прошлом каталоге.
+    private(set) var photosRevision = 0
+    /// Сверку просили, пока шла операция или iPhone был заблокирован: начнётся, как только станет можно.
+    @ObservationIgnored var comparePending = false
+    @ObservationIgnored let index: IndexStore?
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let supportBase: URL?
+    @ObservationIgnored private var foldersGeneration = 0
+    @ObservationIgnored private var foldersReading = false
+    @ObservationIgnored private var observers: [any NSObjectProtocol] = []
     /// Анализ фото и находки; без индекса (`index.sqlite` не открылся) — недоступен, остальное работает.
     let analysis: AnalysisRunner
     /// Подборка к удалению из находок.
@@ -98,13 +123,19 @@ final class AppModel {
     /// iPhone, для которого загружен каталог анализа и подборки (переживает блокировку).
     @ObservationIgnored private var analyzedUDID: String?
 
-    init() {
-        let bridge = IMDBridge()
+    /// `supportBase` — где лежат журнал и индекс (nil — обычное место); `backends` — готовые источники фото.
+    init(
+        bridge: any DeviceBridging = IMDBridge(), defaults: UserDefaults = .standard, supportBase: URL? = nil,
+        backends: [String: PhotoBackend] = [:]
+    ) {
         self.bridge = bridge
-        let settings = AppSettings.load()
+        self.defaults = defaults
+        self.supportBase = supportBase
+        photoBackends = backends
+        let settings = AppSettings.load(from: defaults)
         self.settings = settings
         do {
-            let dir = try AppPaths.applicationSupport()
+            let dir = try AppPaths.applicationSupport(base: supportBase)
             journal = try JournalStore(url: dir.appending(path: "journal.sqlite"))
             journalError = nil
         } catch {
@@ -120,12 +151,13 @@ final class AppModel {
         let index: IndexStore?
         let indexError: String?
         do {
-            index = try IndexStore(url: try AppPaths.applicationSupport().appending(path: "index.sqlite"))
+            index = try IndexStore(url: try AppPaths.applicationSupport(base: supportBase).appending(path: "index.sqlite"))
             indexError = nil
         } catch {
             index = nil
             indexError = "Анализ недоступен: индекс не открылся (\(error.localizedDescription))"
         }
+        self.index = index
         let maxPixel = config.analysisMaxPixel
         let limiter = thumbnails.limiter
         analysis = AnalysisRunner(index: index, unavailableReason: indexError, config: config) { item in
@@ -137,14 +169,17 @@ final class AppModel {
         session = DeviceSession(bridge: bridge, cameraStatus: { udid in box.model?.cameraStatus(for: udid) ?? .absent })
         box.model = self
         analysis.onFindings = { [basket] in basket.apply(findings: $0) }
+        compare.onStatuses = { [photosState] in photosState.setStatuses($0, suggest: $1) }
     }
 
     @MainActor private final class Box { weak var model: AppModel? }
 
     /// Камера ImageCaptureCore + DCIM только для чтения (сверка копий) одного iPhone.
     struct PhotoBackend {
-        let source: ImageCapturePhotoSource
+        let source: any PhotoSource
         let media: any ReadOnlyRemoteFileSystem
+        /// nil — источник всегда готов (демо).
+        let camera: ImageCapturePhotoSource?
     }
 
     var deviceInfo: DeviceInfo? {
@@ -160,10 +195,19 @@ final class AppModel {
         started = true
         // Операции возможны только после восстановления журнала и уборки остатков после аварии:
         // сначала они, потом опрос iPhone.
-        let archiveRoot = settings.archiveRoot
+        let archiveRoot = settings.archiveRoot, cacheBase = supportBase
+        observeFolders()
+        if archiveRoot != nil {
+            // Папка может быть на зависшем сетевом диске: iPhone её не ждёт, ждёт только копирование.
+            archiveCleaning = true
+            Task {
+                try? await blockingIO { _ in StaleTemporaries.remove(archiveRoot: archiveRoot, analysisCache: nil) }
+                archiveCleaning = false
+            }
+        }
         Task {
             await Task.detached {
-                StaleTemporaries.remove(archiveRoot: archiveRoot, analysisCache: try? AppPaths.analysisCache())
+                StaleTemporaries.remove(archiveRoot: nil, analysisCache: try? AppPaths.analysisCache(base: cacheBase))
             }.value
             await reconcileJournalAtLaunch()
             session.start()
@@ -185,6 +229,11 @@ final class AppModel {
 
     private func stateChanged() {
         pruneSources()
+        // Лист удаления относится к iPhone, который сейчас на экране: пропал — подтверждать нечего.
+        if session.state.message != nil || deviceInfo?.udid != photosUDID {
+            photosState.deletion = nil
+            photosState.preview = nil
+        }
         if let info = deviceInfo {
             if lastReadyUDID != info.udid {
                 lastReadyUDID = info.udid
@@ -201,6 +250,8 @@ final class AppModel {
         }
         if photosUDID != nil, photosUDID != deviceInfo?.udid {
             photos = []; photosUDID = nil; photosError = nil; photoBytes = nil
+            photosState.setPhotos([])
+            compare.reset()
         }
         switch analysisStateAction(for: session.state, analyzedUDID: analyzedUDID) {
         case .keep: break
@@ -285,8 +336,10 @@ final class AppModel {
 
     private func cameraStatus(for udid: String) -> CameraStatus {
         if let backend = photoBackends[udid] {
-            let status = backend.source.cameraStatus
-            if status == .restricted { backend.source.requestAccessIfRestricted() }
+            guard let camera = backend.camera else { return .ready }
+            let status = camera.cameraStatus
+            photoLog.notice("cameraStatus(\(udid, privacy: .public)) = \(String(describing: status), privacy: .public)")
+            if status == .restricted { camera.requestAccessIfRestricted() }
             return status
         }
         guard pendingSources.insert(udid).inserted else { return .absent }
@@ -299,8 +352,9 @@ final class AppModel {
                 source.startBrowsing()
                 // Устройство могло исчезнуть, пока шёл запрос.
                 guard photoSourcesToKeep(for: session.state, cached: [udid]).contains(udid) else { return }
-                photoBackends[udid] = PhotoBackend(source: source, media: media)
+                photoBackends[udid] = PhotoBackend(source: source, media: media, camera: source)
             } catch {
+                photoLog.notice("mediaReadOnly failed: \(String(describing: error), privacy: .public)")
                 // Остаёмся absent; повтор на следующем опросе.
             }
         }
@@ -309,6 +363,7 @@ final class AppModel {
 
     /// Убирает источники устройств, которых больше нет (только при noDevice/choose).
     private func pruneSources() {
+        guard photoBackends.values.contains(where: { $0.camera != nil }) else { return }
         let keep = photoSourcesToKeep(for: session.state, cached: Set(photoBackends.keys))
         for udid in photoBackends.keys where !keep.contains(udid) { photoBackends[udid] = nil }
     }
@@ -355,9 +410,14 @@ final class AppModel {
             let items = try await backend.source.catalog()
             guard deviceInfo?.udid == udid else { return }
             // Тот же набор фото того же iPhone и анализ уже идёт/закончен — не перезапускать.
-            let unchanged = analyzedUDID == udid && analysis.phase != .idle
-                && Set(items.map(\.key)) == Set(photos.map(\.key))
-            photos = items
+            let old = Set(photos.map(\.key)), new = Set(items.map(\.key))
+            let unchanged = analyzedUDID == udid && analysis.phase != .idle && old == new
+            if photosUDID != udid || items != photos {
+                photos = items
+                photosState.setPhotos(items)
+            }
+            // Исчезнувшие фото сверку не отменяют, а новые — требуют.
+            if photosUDID != udid || !new.isSubset(of: old) { photosRevision += 1 }
             photosUDID = udid
             photoBytes = items.reduce(0) { $0 + $1.key.size }
             photosError = nil
@@ -368,5 +428,109 @@ final class AppModel {
             guard deviceInfo?.udid == udid else { return }
             photosError = "Не удалось прочитать фото: \(RussianCopy.operationError(error))"
         }
+    }
+
+    // MARK: Папки и сверка
+
+    private func observeFolders() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+            observers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshFolders() }
+            })
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshFolders() }
+        })
+        refreshFolders()
+    }
+
+    /// Перечитывает, где сейчас выбранные папки и доступны ли они.
+    func refreshFolders() {
+        foldersGeneration += 1
+        guard !foldersReading else { return }
+        foldersReading = true
+        let generation = foldersGeneration, settings = settings
+        Task {
+            let found = try? await blockingIO { _ in
+                ResolvedFolders.read(
+                    destination: settings.archiveRoot, bookmark: settings.archiveBookmark, checks: settings.checkFolders)
+            }
+            foldersReading = false
+            // Пока читали, просили ещё раз: зависший диск не должен копить ожидающие потоки.
+            guard let found, generation == foldersGeneration else { return refreshFolders() }
+            if destination != found.destination { destination = found.destination }
+            if extraCheckFolders != found.checks { extraCheckFolders = found.checks }
+            // Папку переименовали или диск сменил имя: дальше работаем с новым местом.
+            if let now = found.destination, now.available {
+                var updated = self.settings
+                if updated.archiveRoot?.path != now.url.path { updated.archiveRoot = now.url }
+                updated.archiveBookmark = found.destinationBookmark
+                if updated != self.settings { self.settings = updated }
+            }
+        }
+    }
+
+    /// Папки, в которых ищутся дубликаты.
+    var compareFolders: [FolderStatus] {
+        (settings.checkDestination ? [destination].compactMap { $0 } : []) + extraCheckFolders
+    }
+
+    struct CompareTrigger: Equatable {
+        let udid: String
+        let photosRevision: Int
+        let folders: [String: Bool]
+        let visual: Bool
+    }
+
+    /// Меняется — сверка начинается заново.
+    var compareTrigger: CompareTrigger? {
+        guard let photosUDID else { return nil }
+        return CompareTrigger(
+            udid: photosUDID, photosRevision: photosRevision,
+            folders: Dictionary(compareFolders.map { ($0.url.path, $0.available) }, uniquingKeysWith: { a, _ in a }),
+            visual: settings.visualCheck)
+    }
+
+    /// `withoutMissing` — человек согласился сверить без недоступных папок.
+    func startCompare(withoutMissing: Bool = false) {
+        comparePending = false
+        let folders = compareFolders
+        guard !photos.isEmpty, !folders.isEmpty else { return compare.reset() }
+        guard photoOperation == nil, let backend = currentPhotoBackend else {
+            comparePending = true
+            return
+        }
+        let usable = folders.filter(\.available)
+        guard !usable.isEmpty, withoutMissing || usable.count == folders.count else {
+            return compare.foldersUnavailable(folders.compactMap(\.problem))
+        }
+        let source = backend.source, limiter = thumbnails.limiter
+        compare.start(CompareRunner.Job(
+            photos: photos, folders: usable.map(\.url), visual: settings.visualCheck, store: index,
+            read: { item, offset, length in
+                try await limiter.run { try await source.read(item, offset: offset, length: length) }
+            },
+            thumbnail: { item in try await limiter.run { try await source.thumbnail(for: item, maxPixel: 256) } }))
+    }
+
+    /// iPhone снова доступен: продолжить отложенную или прерванную сверку.
+    func resumeCompare() {
+        guard currentPhotoBackend != nil else { return }
+        if case .failed = compare.phase { comparePending = true }
+        if comparePending { startCompare() }
+    }
+
+    /// ⌘R: ёмкость, фото, приложения, папки и сверка.
+    func refreshAll() {
+        refreshStorageInBackground()
+        refreshFolders()
+        Task {
+            await loadPhotos()
+            startCompare()
+        }
+        Task { await loadApps() }
     }
 }

@@ -323,6 +323,36 @@ final class FakePhotoSource: PhotoSource, @unchecked Sendable {
         throw DeviceError.service("нет превью")
     }
 
+    func thumbnail(for item: PhotoItem, maxPixel: Int) async throws -> CGImage {
+        throw DeviceError.service("нет превью")
+    }
+
+    private var _reads = 0
+    private var _readError: (any Error)?
+    private var _readOverride: [String: Data] = [:]
+    /// Сколько раз читали куски.
+    var reads: Int { lock.withLock { _reads } }
+    /// Если задано — `read` бросает эту ошибку.
+    var readError: (any Error)? {
+        get { lock.withLock { _readError } }
+        set { lock.withLock { _readError = newValue } }
+    }
+    /// Имя → содержимое, которое `read` отдаёт вместо настоящего.
+    var readOverride: [String: Data] {
+        get { lock.withLock { _readOverride } }
+        set { lock.withLock { _readOverride = newValue } }
+    }
+
+    func read(_ item: PhotoItem, offset: Int64, length: Int) async throws -> Data {
+        try lock.withLock {
+            _reads += 1
+            if let _readError { throw _readError }
+            guard let data = _readOverride[item.key.name] ?? contents[item.key], Int(offset) + length <= data.count
+            else { throw DeviceError.service("нет на телефоне: \(item.key.name)") }
+            return data.subdata(in: Int(offset)..<Int(offset) + length)
+        }
+    }
+
     func download(_ item: PhotoItem, to directory: URL) async throws -> URL {
         let (data, extra): (Data?, [String: Data]) = lock.withLock { (contents[item.key], attachments[item.key] ?? [:]) }
         guard let data else { throw DeviceError.service("нет на телефоне: \(item.key.name)") }

@@ -1,7 +1,10 @@
 import CoreGraphics
 import Foundation
 import ImageCaptureCore
+import os
 import WipeCore
+
+public let photoLog = Logger(subsystem: "WipeWipe", category: "photos")
 
 func mapICCError(_ error: any Error) -> DeviceError {
     let ns = error as NSError
@@ -175,6 +178,7 @@ final class EventRelay: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegat
 
     // ICDeviceBrowserDelegate
     nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
+        photoLog.notice("ICC didAdd \(device.name ?? "-", privacy: .public) serial=\((device as? ICCameraDevice)?.serialNumberString ?? "-", privacy: .public) type=\(device.type.rawValue)")
         forward(device) { $0.deviceAdded($1) }
     }
     nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
@@ -183,19 +187,24 @@ final class EventRelay: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegat
 
     // ICDeviceDelegate
     nonisolated func didRemove(_ device: ICDevice) { forward(device) { $0.deviceGone($1) } }
-    nonisolated func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {}
+    nonisolated func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
+        photoLog.notice("ICC didOpenSession error=\(String(describing: error), privacy: .public)")
+    }
     nonisolated func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
         forward(device) { $0.sessionClosed($1) }
     }
 
     // ICCameraDeviceDelegate
     nonisolated func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
+        photoLog.notice("ICC ready (catalog complete)")
         forward(device) { $0.catalogDidComplete($1) }
     }
     nonisolated func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
+        photoLog.notice("ICC enableAccessRestriction")
         forward(device) { $0.accessRestricted($1) }
     }
     nonisolated func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
+        photoLog.notice("ICC removeAccessRestriction")
         forward(device) { $0.accessRestrictionRemoved($1) }
     }
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}

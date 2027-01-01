@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import WipeCore
 
@@ -291,6 +292,55 @@ struct SafeDeletePipelineTests {
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
         _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
         #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+
+    // MARK: - Выгрузка на другой диск
+
+    @Test func freeSpaceFallsBackWhenImportantIsZeroOrMissing() {
+        #expect(usableFreeSpace(important: 0, plain: 500) == 500)   // exFAT
+        #expect(usableFreeSpace(important: nil, plain: 500) == 500)  // сетевой диск
+        #expect(usableFreeSpace(important: 900, plain: 500) == 900)
+        #expect(usableFreeSpace(important: 0, plain: nil) == nil)
+    }
+
+    @Test func copyInAnotherArchiveDoesNotCount() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        let elsewhere = tmpDir().appending(path: "a.HEIC")
+        try Data("AAA".utf8).write(to: elsewhere)
+        try env.journal.recordArchived(sha256: sha("AAA"), path: elsewhere.path)
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root)
+        #expect(env.filesInArchive().count == 1)
+    }
+
+    @Test func missingArchiveRootStopsAndIsNotCreated() async throws {
+        let env = PipelineEnv(items: ["a": "AAA"])
+        try FileManager.default.removeItem(at: env.root)
+        await #expect(throws: PipelineError.archiveRootUnavailable(env.root.path)) {
+            try await env.pipeline.export(env.items, archiveRoot: env.root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: env.root.path))
+        #expect(env.phone.downloads == 0)
+    }
+
+    @Test func exportStopsOnDisconnectInsteadOfFailingEveryItem() async throws {
+        let env = PipelineEnv(items: ["a": "AAA", "b": "BBB", "c": "CCC"], downloadFails: ["b", "c"])
+        await #expect(throws: DeviceError.disconnected) {
+            try await env.pipeline.export(env.items, archiveRoot: env.root)
+        }
+        #expect(env.phone.downloads == 2)
+        #expect(try env.outcomes() == ["a": .exportedOnly])
+        #expect(env.tempLeftovers().isEmpty)
+    }
+
+    @Test func progressReachesTotals() async throws {
+        let env = PipelineEnv(items: ["a": "AAA", "b": "BBBB"])
+        let seen = Mutex<[PipelineProgress]>([])
+        _ = try await env.pipeline.export(env.items, archiveRoot: env.root) { p in seen.withLock { $0.append(p) } }
+        let all = seen.withLock { $0 }
+        #expect(all.map(\.done) == [0, 1, 2])
+        #expect(all.last?.bytesDone == 7 && all.last?.bytesTotal == 7)
+        #expect(all.last?.copiedID == "b")
+        #expect(all.last?.copiedPath == env.items[1].archiveURL.path)
     }
 
     private func sha(_ s: String) -> String {

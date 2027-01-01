@@ -52,6 +52,8 @@ public final class ImageCapturePhotoSource: PhotoSource {
     private let relay = EventRelay()
     private var camera: ICCameraDevice?
     private var catalogComplete = false
+    /// Каталог был, но пропал вместе с соединением.
+    private var catalogLost = false
     private var readyTask: Task<Void, any Error>?
     private var deviceSignal: Signal<Void>?
     private var sessionSignal: Signal<Void>?
@@ -96,6 +98,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
 
     /// Запускает поиск камер (идемпотентно); нужен, чтобы `cameraStatus` работал до первого `catalog()`.
     public func startBrowsing() {
+        photoLog.notice("startBrowsing isBrowsing=\(self.browser.isBrowsing) known=\(self.browser.devices?.count ?? -1)")
         if !browser.isBrowsing { browser.start() }
         for device in browser.devices ?? [] { deviceAdded(device) }
     }
@@ -110,12 +113,15 @@ public final class ImageCapturePhotoSource: PhotoSource {
             restricted: cam.isAccessRestrictedAppleDevice, hasOpenSession: cam.hasOpenSession,
             lastRequest: lastAccessRequest, now: now, minInterval: Self.accessRequestInterval)
         else { return }
+        photoLog.notice("requestAccess: requesting session (restricted=\(cam.isAccessRestrictedAppleDevice) open=\(cam.hasOpenSession))")
         lastAccessRequest = now
         cam.delegate = relay
         // До открытия сессии: иначе каталог придёт JPEG/H.264 вместо оригиналов.
         cam.mediaPresentation = .originalAssets
         catalogComplete = false
-        cam.requestOpenSession(options: nil) { @Sendable _ in }
+        cam.requestOpenSession(options: nil) { @Sendable error in
+            photoLog.notice("requestAccess: completion error=\(String(describing: error), privacy: .public)")
+        }
     }
 
     public var cameraStatus: CameraStatus {
@@ -149,10 +155,35 @@ public final class ImageCapturePhotoSource: PhotoSource {
         }
     }
 
+    public func thumbnail(for item: PhotoItem, maxPixel: Int) async throws -> CGImage {
+        try await thumbnail(of: try entry(for: item).file, maxPixel: maxPixel)
+    }
+
+    /// Кусок оригинала (`requestReadData`): путь в DCIM не нужен, файл целиком не скачивается.
+    public func read(_ item: PhotoItem, offset: Int64, length: Int) async throws -> Data {
+        guard offset >= 0, length > 0, offset + Int64(length) <= item.key.size else {
+            throw DeviceError.service("чтение за пределами файла: \(item.key.name)")
+        }
+        let file = try entry(for: item).file
+        let data: Data = try await perform("чтение \(item.key.name)", watch: .fixed) { signal in
+            file.requestReadData(atOffset: off_t(offset), length: off_t(length)) { @Sendable data, error in
+                let r: Result<Data, any Error> = error.map { .failure(mapICCError($0)) }
+                    ?? data.map { .success($0) } ?? .failure(DeviceError.service("пустой ответ при чтении"))
+                Task { @MainActor in signal.finish(r) }
+            }
+            return nil
+        }
+        guard data.count == length else {
+            throw DeviceError.service("прочитано \(data.count) байт из \(length): \(item.key.name)")
+        }
+        return data
+    }
+
     /// Выгружает только `item` и его спутники AAE/XMP (без пары по группе — группы собирает вызывающий).
     /// Всегда создаёт **новые** файлы в `directory` (при совпадении имени — "IMG_1-1.HEIC"), никогда не
     /// возвращает уже лежавший там файл. Вызывающий передаёт свою отдельную временную папку.
     public func download(_ item: PhotoItem, to directory: URL) async throws -> URL {
+        _ = try entry(for: item)
         let files = try downloadTargets(for: item.key) { entries[$0]?.part }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var urls: [URL] = []
@@ -226,11 +257,6 @@ public final class ImageCapturePhotoSource: PhotoSource {
             attachments: e.attachments.map { $0.name ?? "?" })
     }
 
-    /// Превью ровно как его отдаёт iPhone, без запасного пути через оригинал.
-    public func deviceThumbnail(for item: PhotoItem, maxPixel: Int) async throws -> CGImage {
-        try await thumbnail(of: try entry(for: item).file, maxPixel: maxPixel)
-    }
-
     // MARK: Каталог
 
     private func rebuildEntries(files: [ICCameraFile], index: DCIMIndex) -> [PhotoItem] {
@@ -244,6 +270,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
         }
         let parts = assembleCatalog(files.compactMap { input($0, withSidecars: true) })
         entries = [:]
+        catalogLost = false
         catalogItems = parts.map { part in
             let item = PhotoItem(
                 key: part.key, dcimPath: index.path(name: part.key.name, size: part.key.size), uti: part.uti,
@@ -267,6 +294,8 @@ public final class ImageCapturePhotoSource: PhotoSource {
 
     private func entry(for item: PhotoItem) throws -> Entry {
         guard let e = entries[item.key] else {
+            // Отключение очищает каталог: это не сбой одного файла, продолжать со следующими незачем.
+            if catalogLost { throw DeviceError.disconnected }
             throw DeviceError.service("фото не из текущего каталога: \(item.key.name)")
         }
         return e
@@ -310,15 +339,26 @@ public final class ImageCapturePhotoSource: PhotoSource {
         let stall = StallWatch(
             progress: progress, directory: directory,
             limit: Self.stallLimit, limitWithoutSignals: Self.stallLimitWithoutSignals)
-        return try await signal.wait(
-            period: period, cancellable: cancellable, onCancel: { stall.cancel() }
-        ) { [weak self] in
-            if case .transfer = watch, self?.camera != nil, !stall.stalled(after: period) { return nil }
-            stall.cancel()  // бросаем запрос — просим ImageCaptureCore его остановить
-            guard let cam = self?.camera else { return DeviceError.disconnected }
-            return cam.isAccessRestrictedAppleDevice
-                ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) \(stuck)")
+        do {
+            return try await signal.wait(
+                period: period, cancellable: cancellable, onCancel: { stall.cancel() }
+            ) { [weak self] in
+                if case .transfer = watch, self?.camera != nil, !stall.stalled(after: period) { return nil }
+                stall.cancel()  // бросаем запрос — просим ImageCaptureCore его остановить
+                guard let cam = self?.camera else { return DeviceError.disconnected }
+                return cam.isAccessRestrictedAppleDevice
+                    ? DeviceError.locked : DeviceError.service("ImageCaptureCore: \(what) \(stuck)")
+            }
+        } catch {
+            throw deviceCause(of: error)
         }
+    }
+
+    /// Колбэк запроса часто сообщает об ошибке раньше, чем приходит событие об отключении или блокировке.
+    private func deviceCause(of error: any Error) -> any Error {
+        guard case .service? = error as? DeviceError else { return error }
+        guard let camera else { return DeviceError.disconnected }
+        return camera.isAccessRestrictedAppleDevice ? DeviceError.locked : error
     }
 
     /// «60 с», «10 мин».
@@ -484,6 +524,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
         if !browsedCameras.contains(where: { $0.serial == cam.serialNumberString && $0.name == (cam.name ?? "") }) {
             browsedCameras.append(ICCCameraSummary(name: cam.name ?? "", serial: cam.serialNumberString, matchesUDID: matches))
         }
+        photoLog.notice("deviceAdded serial=\(cam.serialNumberString ?? "-", privacy: .public) udid=\(self.udid, privacy: .public) matches=\(matches) haveCamera=\(self.camera != nil) restricted=\(cam.isAccessRestrictedAppleDevice)")
         guard matches, camera == nil else { return }
         camera = cam
         cam.delegate = relay
@@ -525,6 +566,7 @@ public final class ImageCapturePhotoSource: PhotoSource {
 
     private func resetSession(error: DeviceError) {
         catalogComplete = false
+        catalogLost = true
         readyTask = nil
         entries = [:]
         catalogItems = []

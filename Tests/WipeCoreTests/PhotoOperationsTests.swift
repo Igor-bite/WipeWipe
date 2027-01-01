@@ -202,14 +202,14 @@ struct PhotoOperationsTests {
         #expect(env.source.deleteCalls.isEmpty)
     }
 
-    @Test func adapterFreeSpaceCreatesRootAndReadsVolume() throws {
+    @Test func adapterFreeSpaceReadsVolumeAndNeverCreatesRoot() throws {
         let env = PhotoEnv([])
         let adapter = PhotoDeleteAdapter(
             source: env.source, media: env.media, itemsByID: [:], stashDirectory: env.root.appending(path: "stash"))
-        let root = env.root.appending(path: "new-archive")
-        let free = try adapter.operations.freeSpace(root)
-        #expect(free > 0)
-        #expect(FileManager.default.fileExists(atPath: root.path))
+        #expect(try adapter.operations.freeSpace(env.root) > 0)
+        let gone = env.root.appending(path: "new-archive")
+        #expect(throws: PipelineError.archiveRootUnavailable(gone.path)) { try adapter.operations.freeSpace(gone) }
+        #expect(!FileManager.default.fileExists(atPath: gone.path))
     }
 
     @Test func attachmentPlacementFailureRescuesAttachmentAndNotesWhere() async throws {
@@ -288,6 +288,63 @@ struct PhotoOperationsTests {
         let aae = try #require(files.first { $0.hasSuffix("IMG_0001.AAE") })
         #expect(env.text(rescued.appending(path: aae)) == "EDIT")
         #expect(!FileManager.default.fileExists(atPath: env.root.appending(path: ".wipewipe-attachments").path))
+    }
+
+    // MARK: - Быстрая сверка выгрузки
+
+    @Test func exportReadsSamplesInsteadOfWholeFile() async throws {
+        // В DCIM другое содержимое: полный SHA-256 не сошёлся бы, но он и не нужен.
+        let p = photo("IMG_0001.HEIC", "MAIN")
+        let env = PhotoEnv([p], dcimOverride: ["/DCIM/100APPLE/IMG_0001.HEIC": "XXXX"])
+        let r = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(r.exportedOnly.count == 1 && r.sizeOnly.isEmpty)
+        #expect(env.source.reads == 1)
+    }
+
+    @Test func exportWorksWithoutDCIMPath() async throws {
+        let p = photo("IMG_0005.HEIC", "MAIN", dcim: false)
+        let env = PhotoEnv([p])
+        let r = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(r.exportedOnly.count == 1 && r.sizeOnly.isEmpty)
+        #expect(env.text(env.archived(p.0)) == "MAIN")
+    }
+
+    @Test func unreadableSamplesWithoutDCIMPathAreNoted() async throws {
+        let p = photo("IMG_0005.HEIC", "MAIN", dcim: false)
+        let env = PhotoEnv([p])
+        env.source.readError = DeviceError.service("не умею")
+        let r = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(r.sizeOnly == [p.0.key.description])
+        #expect(try env.journal.all().first?.note == "сверен только размер")
+        #expect(env.text(env.archived(p.0)) == "MAIN")
+    }
+
+    @Test func unreadableSamplesFallBackToFullHash() async throws {
+        let good = photo("A.HEIC", "GOOD"), bad = photo("B.HEIC", "BADD")
+        let env = PhotoEnv([good, bad], dcimOverride: ["/DCIM/100APPLE/B.HEIC": "XXXX"])
+        env.source.readError = DeviceError.service("не умею")
+        let r = try await env.ops.export([good.0, bad.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(r.exportedOnly == [good.0.key.description] && r.sizeOnly.isEmpty)
+        #expect(r.failedVerification == [bad.0.key.description])
+    }
+
+    @Test func mismatchedSampleIsNotSaved() async throws {
+        let p = photo("IMG_0005.HEIC", "MAIN", dcim: false)
+        let env = PhotoEnv([p])
+        env.source.readOverride = ["IMG_0005.HEIC": Data("MAIX".utf8)]
+        let r = try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        #expect(r.failedVerification == [p.0.key.description])
+        #expect(env.archiveFiles().isEmpty)
+    }
+
+    @Test func disconnectStopsExportAndKeepsReadyCopies() async throws {
+        let p = photo("A.HEIC", "AAA")
+        let env = PhotoEnv([p])
+        env.source.readError = DeviceError.disconnected
+        await #expect(throws: DeviceError.disconnected) {
+            try await env.ops.export([p.0], catalog: env.catalog, archiveRoot: env.root)
+        }
+        #expect(env.archiveFiles().isEmpty)
     }
 
     // MARK: - Review r1

@@ -51,6 +51,7 @@ struct OverviewView: View {
                 }
                 if let e = model.storageError { Text(e).foregroundStyle(.red).font(.callout) }
                 if let e = model.journalError { Text(e).foregroundStyle(.orange).font(.callout) }
+                newPhotosCard
                 reclaimableBlock
                 pendingBlock
             }
@@ -58,6 +59,49 @@ struct OverviewView: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .task { await model.refreshJournal() }
+    }
+
+    /// Главное действие: сколько новых фото можно скачать или с чего начать.
+    private var newPhotosCard: some View {
+        Button {
+            if model.photosState.isCompared { model.photosState.filter = .new }
+            model.selection = .photos(.all)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "square.and.arrow.down.on.square").font(.title2).foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    let (title, detail) = newPhotosText
+                    Text(title).font(.headline)
+                    Text(detail).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }
+            .padding(12)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: 520)
+    }
+
+    private var newPhotosText: (String, String) {
+        let place = model.compareFolders.map(\.title).joined(separator: ", ")
+        switch model.compare.phase {
+        case .finished:
+            guard let new = model.photosState.totals[.new] else { return ("Новых фото нет", "Всё уже есть: \(place)") }
+            return ("Новых фото: \(new.count) · \(RussianCopy.bytes(new.bytes))", "Ещё не скачаны: \(place)")
+        case .scanning, .comparing, .visual:
+            return ("Ищу новые фото…", "Сверяю с диском: \(place)")
+        case .foldersUnavailable(let reasons):
+            return ("Новые фото не проверены", reasons.joined(separator: "; "))
+        case .failed(let message):
+            return ("Новые фото не проверены", message)
+        case .idle:
+            return model.compareFolders.isEmpty
+                ? ("Скачать фото без дубликатов", "Выберите папку — WipeWipe найдёт фото, которых в ней ещё нет")
+                : ("Скачать фото", "Жду каталог фото iPhone")
+        }
     }
 
     @ViewBuilder private var reclaimableBlock: some View {

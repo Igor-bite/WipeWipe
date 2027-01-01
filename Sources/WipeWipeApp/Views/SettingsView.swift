@@ -12,15 +12,14 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            LabeledContent("Папка архива") {
+            LabeledContent("Куда скачивать") {
                 HStack {
                     Text(model.settings.archiveRoot?.path ?? "не выбрана")
                         .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     Button("Выбрать…") {
-                        if let url = chooseArchiveFolder(startingAt: model.settings.archiveRoot) {
-                            model.settings.archiveRoot = url
-                        }
+                        model.chooseDestination()
                     }
+                    .disabled(model.isBusy)
                 }
             }
             TextField("Порог „большое видео“, МБ", value: megabytes, format: .number)

@@ -3,7 +3,7 @@ import Foundation
 import WipeCore
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>|photos|apps|delete-test <имя файла>>\n".utf8))
+    FileHandle.standardError.write(Data("usage: wipe-probe <info|pair|disk-usage|ls-dcim|docs <bundleID>|photos|read-test|apps|delete-test <имя файла>>\n".utf8))
     exit(64)
 }
 
@@ -71,7 +71,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
         let d = source.diagnostics(for: item)
         var thumb = "превью: ошибка"
         do {
-            let img = try await source.deviceThumbnail(for: item, maxPixel: 1024)
+            let img = try await source.thumbnail(for: item, maxPixel: 1024)
             maxSide = max(maxSide, max(img.width, img.height))
             thumb = "превью@1024: \(img.width)x\(img.height)"
         } catch {
@@ -85,6 +85,50 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
             """)
     }
     print("Максимальная длинная сторона превью при запросе 1024 px: \(maxSide) px (ошибок: \(thumbFailures))")
+}
+
+/// Только чтение: куски файлов через ImageCaptureCore (как при поиске дубликатов) против тех же файлов,
+/// скачанных через AFC; плюс несколько файлов без пути в DCIM — читаются ли они вообще.
+@MainActor func readTest(udid: String, media: any ReadOnlyRemoteFileSystem) async throws {
+    let source = ImageCapturePhotoSource(udid: udid, media: media, deletionMode: DeviceFindings.photoDeletionMode)
+    let items = try await loadCatalog(source)
+    let dir = FileManager.default.temporaryDirectory.appending(path: "wipe-probe-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let known = items.filter { $0.dcimPath != nil && $0.key.size < 50_000_000 }
+    let step = max(1, known.count / 5)
+    var bad = 0
+    for item in stride(from: 0, to: known.count, by: step).prefix(5).map({ known[$0] }) {
+        let local = dir.appending(path: UUID().uuidString)
+        try await media.download(item.dcimPath!, to: local)
+        var notes: [String] = []
+        for range in FileSampling.ranges(size: item.key.size) {
+            let started = ContinuousClock.now
+            do {
+                let phone = try await source.read(
+                    item, offset: range.lowerBound, length: Int(range.upperBound - range.lowerBound))
+                let same = try phone == FileSampling.read(local, range)
+                if !same { bad += 1 }
+                notes.append("\(range.lowerBound): \(same ? "совпал" : "НЕ СОВПАЛ") за \(started.duration(to: .now))")
+            } catch {
+                bad += 1
+                notes.append("\(range.lowerBound): \(describe(error))")
+            }
+        }
+        print("\(item.key.name)  \(fmt(item.key.size))\n  " + notes.joined(separator: "\n  "))
+    }
+    let orphans = items.filter { $0.dcimPath == nil }
+    print("Без dcimPath: \(orphans.count)")
+    for item in orphans.prefix(5) {
+        do {
+            _ = try await source.read(item, offset: 0, length: Int(min(item.key.size, Int64(FileSampling.chunk))))
+            print("  \(item.key.name): читается")
+        } catch {
+            bad += 1
+            print("  \(item.key.name): \(describe(error))")
+        }
+    }
+    print(bad == 0 ? "ИТОГ: куски читаются верно" : "ИТОГ: сбоев \(bad)")
 }
 
 /// Удаляет файл, имя которого точно ввёл человек (с парой Live Photo и спутниками AAE/XMP), после явного «yes».
@@ -119,7 +163,7 @@ func walk(_ fs: any ReadOnlyRemoteFileSystem, _ path: String, depth: Int, limit:
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first,
-      ["info", "pair", "disk-usage", "ls-dcim", "docs", "photos", "apps", "delete-test"].contains(command)
+      ["info", "pair", "disk-usage", "ls-dcim", "docs", "photos", "read-test", "apps", "delete-test"].contains(command)
 else { usage() }
 if command == "docs" && args.count < 2 { usage() }
 if command == "delete-test" && (args.count != 2 || args[1].isEmpty) { usage() }
@@ -147,6 +191,8 @@ do {
         _ = try await walk(fs, "/Documents", depth: 0, limit: .max, printed: &printed)
     case "photos":
         try await probePhotos(udid: udid, media: try await bridge.mediaReadOnly(udid: udid))
+    case "read-test":
+        try await readTest(udid: udid, media: try await bridge.mediaReadOnly(udid: udid))
     case "apps":
         // Только чтение: топ-20 пользовательских приложений по размеру.
         let apps = try await bridge.listApps(udid: udid).sorted { $0.totalBytes > $1.totalBytes }

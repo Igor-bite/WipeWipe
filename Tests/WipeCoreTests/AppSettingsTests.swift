@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import WipeCore
+@testable import WipeCore
 
 private func makeDefaults() -> UserDefaults {
     let name = "wipewipe.tests.\(UUID().uuidString)"
@@ -35,4 +35,57 @@ private func makeDefaults() -> UserDefaults {
     s.archiveRoot = nil
     s.save(to: d)
     #expect(d.string(forKey: "archiveRoot") == nil)
+}
+
+@Test func settingsKeepCheckFoldersAndOptions() {
+    let d = makeDefaults()
+    let empty = AppSettings.load(from: d)
+    #expect(empty.checkDestination && empty.checkFolders.isEmpty && !empty.visualCheck)
+    #expect(empty.thumbnailSize == AppSettings.defaultThumbnailSize)
+    var s = empty
+    s.archiveRoot = URL(filePath: "/Volumes/SSD/iPhone")
+    s.archiveBookmark = Data([1, 2])
+    s.checkDestination = false
+    s.checkFolders = [FolderRef(path: "/Volumes/NAS/Фото", bookmark: Data([3]))]
+    s.visualCheck = true
+    s.thumbnailSize = 200
+    s.save(to: d)
+    #expect(AppSettings.load(from: d) == s)
+}
+
+@Test func changingArchiveRootDropsItsBookmark() {
+    var s = AppSettings(archiveRoot: URL(filePath: "/a"))
+    s.archiveBookmark = Data([1])
+    s.archiveRoot = URL(filePath: "/a")
+    #expect(s.archiveBookmark != nil)
+    s.archiveRoot = URL(filePath: "/b")
+    #expect(s.archiveBookmark == nil)
+}
+
+@Test func folderIsFoundAfterRenameAndFallsBackToPath() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "folder-ref-\(UUID().uuidString)")
+    let old = root.appending(path: "Фото"), new = root.appending(path: "Снимки")
+    try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let ref = FolderRef(old)
+    try FileManager.default.moveItem(at: old, to: new)
+    #expect(ref.resolve().resolvingSymlinksInPath().path == new.resolvingSymlinksInPath().path)
+    try FileManager.default.removeItem(at: new)
+    #expect(ref.resolve().path == old.path)
+}
+
+@Test func folderInTrashIsNotUsed() {
+    #expect(FolderRef.isInTrash(URL(filePath: "/Volumes/SSD/.Trashes/502/iPhone")))
+    #expect(FolderRef.isInTrash(URL(filePath: "/Users/x/.Trash/iPhone")))
+    #expect(!FolderRef.isInTrash(URL(filePath: "/Volumes/SSD/iPhone")))
+}
+
+@Test func cancelledBlockingWorkReturnsAtOnce() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let task = Task { try await blockingIO { _ in gate.wait() } }   // «зависший» диск
+    try await Task.sleep(for: .milliseconds(50))
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
+    gate.signal()
+    #expect(try await blockingIO { _ in 7 } == 7)
 }

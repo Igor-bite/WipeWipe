@@ -3,7 +3,7 @@ import Foundation
 /// Тексты операций выгрузки/удаления (сводки, предупреждения, причины недоступности).
 extension RussianCopy {
     public static let journalUnavailable = "Журнал недоступен"
-    public static let chooseArchiveFolder = "Выберите папку архива в настройках"
+    public static let chooseArchiveFolder = "Выберите папку, куда скачивать"
 
     /// «Удалено N, не прошли сверку M — оставлены на iPhone» (+ выгруженные без удаления и сбои, если есть).
     public static func deleteSummary(_ r: PipelineReport) -> String {
@@ -22,11 +22,12 @@ extension RussianCopy {
         return parts.joined(separator: "; ")
     }
 
-    /// «Выгружено N файлов на Mac» (+ не прошедшие сверку и сбои, если есть).
+    /// «Скачано N файлов» (+ не прошедшие сверку и сбои, если есть).
     public static func exportSummary(_ r: PipelineReport) -> String {
-        var parts = ["Выгружено \(files(r.exportedOnly.count)) на Mac"]
+        var parts = ["Скачано \(files(r.exportedOnly.count))"]
         if !r.failedVerification.isEmpty { parts.append("не прошли сверку \(r.failedVerification.count)") }
         if !r.failed.isEmpty { parts.append("не удалось скопировать \(files(r.failed.count))") }
+        if !r.sizeOnly.isEmpty { parts.append("сверен только размер у \(r.sizeOnly.count)") }
         return parts.joined(separator: "; ")
     }
 
@@ -48,7 +49,11 @@ extension RussianCopy {
     public static func operationError(_ error: any Error) -> String {
         switch error {
         case PipelineError.insufficientSpace(let needed, let available):
-            "Недостаточно места в архиве: нужно \(bytes(needed)), доступно \(bytes(available))"
+            "Недостаточно места: нужно \(bytes(needed)), доступно \(bytes(available))"
+        case PipelineError.archiveRootUnavailable(let path):
+            "Папка недоступна, возможно, диск отключён: \(path)"
+        case CompareError.folderUnavailable(let url):
+            "Папка недоступна, возможно, диск отключён: \(url.path)"
         case PhotoOperationError.noArchiveRoot:
             chooseArchiveFolder
         case PhotoOperationError.unknownItem(let name):
@@ -108,7 +113,22 @@ extension RussianCopy {
         "Анализ: \(done) из \(total)"
     }
 
-    private static func files(_ n: Int) -> String {
+    /// «Скачиваю файл 45 из 312 · 3,2 ГБ из 18,4 ГБ»
+    public static func copyProgress(_ p: PipelineProgress) -> String {
+        "Скачиваю файл \(min(p.done + 1, max(1, p.total))) из \(p.total) · \(bytes(p.bytesDone)) из \(bytes(p.bytesTotal))"
+    }
+
+    /// «Выбрано 312 фото · 18,4 ГБ», плюс сколько из них скрыто фильтром.
+    public static func selectionSummary(count: Int, bytes b: Int64, hidden: Int) -> String {
+        "Выбрано \(count) фото · \(bytes(b))" + (hidden > 0 ? ", не видно в фильтре \(hidden)" : "")
+    }
+
+    /// Выгрузка прервалась ошибкой, но часть файлов уже сохранена.
+    public static func interruptedExport(_ error: any Error, copied: Int) -> String {
+        operationError(error) + (copied > 0 ? "\nУспели скачать и сохранить: \(files(copied))" : "")
+    }
+
+    static func files(_ n: Int) -> String {
         "\(n) \(plural(n, "файл", "файла", "файлов"))"
     }
 }

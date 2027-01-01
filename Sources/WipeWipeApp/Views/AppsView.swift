@@ -89,7 +89,7 @@ struct AppsView: View {
     @State private var keepCopy = true
     @State private var labels: [String: Set<AppLabel>] = [:]
 
-    private var busy: Bool { model.appOperation != nil || model.photoOperation != nil }
+    private var busy: Bool { model.isBusy }
     private var rows: [AppRow] {
         model.apps.map { AppRow.appRow($0, tree: model.appFileTrees[$0.bundleID]) }.sorted(using: sortOrder)
     }
@@ -142,12 +142,14 @@ struct AppsView: View {
                     title: RussianCopy.deleteFiles(count: files.count, bytes: files.reduce(0) { $0 + $1.size }),
                     warning: nil, keepCopy: $keepCopy,
                     confirmDisabledReason: model.appOperationsUnavailableReason
-                        ?? RussianCopy.confirmDisabledReason(keepCopy: keepCopy, archiveRoot: model.settings.archiveRoot),
+                        ?? (keepCopy ? model.copyUnavailableReason : nil),
                     onConfirm: {
                         model.deleteAppFiles(
                             bundleID: request.bundleID, nodes: request.nodes, keepCopy: keepCopy, udid: request.udid)
                     })
             }
+            .focusedSceneValue(\.deleteAction, deleteAction)
+            .onDeleteCommand { if deleteAction.isEnabled { deleteAction.run() } }
             .alert(
                 model.appOperationResult?.title ?? "",
                 isPresented: Binding(
@@ -251,42 +253,53 @@ struct AppsView: View {
         [AppLabel.heavy, .bloated, .hasFiles].filter(set.contains)
     }
 
+    private var canDeleteApps: Bool {
+        !chosen.isEmpty && chosen.count == selection.count && !busy && model.appOperationsUnavailableReason == nil
+    }
+    private var canDeleteFiles: Bool {
+        chosenFiles != nil && !busy && model.appOperationsUnavailableReason == nil
+    }
+
+    private func requestAppDeletion() {
+        if let udid = model.deviceInfo?.udid { deletion = AppDeletionRequest(udid: udid, apps: chosen) }
+    }
+
+    private func requestFileDeletion() {
+        guard let files = chosenFiles, let udid = model.deviceInfo?.udid else { return }
+        keepCopy = true
+        fileDeletion = AppFilesDeletionRequest(udid: udid, bundleID: files.bundleID, nodes: files.nodes)
+    }
+
+    /// ⌘⌫ и ⌫: удаляет то, что выбрано, — приложения или файлы.
+    private var deleteAction: ScreenAction {
+        let free = deletion == nil && fileDeletion == nil
+        return selectionHasApps
+            ? ScreenAction(title: "Удалить приложения…", isEnabled: free && canDeleteApps, run: requestAppDeletion)
+            : ScreenAction(title: selection.isEmpty ? "Удалить…" : "Удалить файлы…", isEnabled: free && canDeleteFiles, run: requestFileDeletion)
+    }
+
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItem {
-            Button { Task { await model.loadApps() } } label: {
-                Label("Обновить", systemImage: "arrow.clockwise")
-            }
-            .disabled(model.appsLoading || busy)
-            .help("Перечитать список приложений")
-        }
-        ToolbarItem {
-            Button {
-                if let udid = model.deviceInfo?.udid { deletion = AppDeletionRequest(udid: udid, apps: chosen) }
-            } label: {
+            Button(action: requestAppDeletion) {
                 Label("Удалить…", systemImage: "trash")
             }
-            .disabled(chosen.isEmpty || chosen.count != selection.count || busy || model.appOperationsUnavailableReason != nil)
+            .disabled(!canDeleteApps)
             .help(model.appOperationsUnavailableReason ?? "Удалить выбранные приложения с iPhone")
         }
         ToolbarItem {
             Button {
                 if let files = chosenFiles { model.exportAppFiles(bundleID: files.bundleID, nodes: files.nodes) }
             } label: {
-                Label("Выгрузить на Mac", systemImage: "square.and.arrow.down")
+                Label("Скачать файлы", systemImage: "square.and.arrow.down")
             }
             .disabled(chosenFiles == nil || busy || model.exportDisabledReason != nil)
-            .help(model.exportDisabledReason ?? "Скопировать выбранные файлы в архив на Mac со сверкой")
+            .help(model.exportDisabledReason ?? "Скопировать выбранные файлы на диск со сверкой")
         }
         ToolbarItem {
-            Button {
-                if let files = chosenFiles, let udid = model.deviceInfo?.udid {
-                    keepCopy = true
-                    fileDeletion = AppFilesDeletionRequest(udid: udid, bundleID: files.bundleID, nodes: files.nodes)
-                }
-            } label: {
+            Button(action: requestFileDeletion) {
                 Label("Удалить файлы…", systemImage: "trash.slash")
             }
-            .disabled(chosenFiles == nil || busy || model.appOperationsUnavailableReason != nil)
+            .disabled(!canDeleteFiles)
             .help(model.appOperationsUnavailableReason ?? "Удалить выбранные файлы с iPhone")
         }
     }

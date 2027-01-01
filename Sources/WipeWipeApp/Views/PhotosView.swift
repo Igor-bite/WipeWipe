@@ -3,48 +3,75 @@ import DeviceAccess
 import SwiftUI
 import WipeCore
 
-/// Сетка фото iPhone: сортировка, выбор (клик / ⌘-клик), выгрузка на Mac и удаление через конвейер.
+/// Все фото iPhone: папки и сверка сверху, сетка, внизу — выделенное и главные действия.
 struct PhotosView: View {
-    let model: AppModel
-    let filter: PhotoFilter
+    @Bindable var model: AppModel
+    @Bindable var state: PhotosState
 
-    @State private var sort: PhotoSortOrder = .date
-    @State private var sorted: [PhotoItem] = []
-    @State private var selection: Set<PhotoKey> = []
-    @State private var deletion: PhotoDeletionRequest?
     @State private var keepCopy = true
 
-    private var busy: Bool { model.photoOperation != nil }
-
-    /// Выбор, расширенный до целых групп (Live Photo) — ровно то, что выгрузится/удалится.
-    private var expandedSelection: [PhotoItem] {
-        expandGroups(model.photos.filter { selection.contains($0.key) }, in: model.photos)
+    init(model: AppModel) {
+        self.model = model
+        state = model.photosState
     }
+
+    private var source: (any PhotoSource)? { model.currentPhotoBackend?.source }
 
     var body: some View {
-        content
-            .navigationTitle("Фото")
-            .toolbar { toolbar }
-            .safeAreaInset(edge: .bottom) { footer }
-            .task(id: model.photosLoadTrigger) { await model.loadPhotos() }
-            .onChange(of: model.photos, initial: true) { resort() }
-            .onChange(of: sort) { resort() }
-            .sheet(item: $deletion) { request in
-                PhotoDeletionSheet(model: model, chosen: request.items, keepCopy: $keepCopy)
-            }
-            .photoOperationAlert(model)
+        VStack(spacing: 0) {
+            ExportBar(model: model)
+            Divider()
+            content
+        }
+        .navigationTitle("Фото")
+        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        .task(id: model.photosLoadTrigger) { await model.loadPhotos() }
+        .sheet(item: $state.deletion) { request in
+            PhotoDeletionSheet(model: model, request: request, keepCopy: $keepCopy)
+        }
+        .sheet(isPresented: Binding(get: { state.preview != nil }, set: { if !$0 { state.preview = nil } })) {
+            PhotoPreviewSheet(
+                items: state.visible.compactMap { state.byID[$0]?.lead },
+                current: Binding(get: { state.preview }, set: { move(to: $0) }),
+                loader: model.thumbnails, source: source,
+                similarFile: { if case .looksLike(let url)? = state.statuses[$0] { url } else { nil } },
+                selected: { key in
+                    Binding(
+                        get: { state.selection.ids.contains(key) },
+                        set: { on in
+                            let chosen = state.visibleSelection
+                            state.select(on ? chosen.union([key]) : chosen.subtracting([key]), keepHidden: true)
+                        })
+                })
+        }
+        .photoOperationAlert(model)
+        .focusedSceneValue(\.deleteAction, ScreenAction(title: "Удалить…", isEnabled: canDelete, run: requestDeletion))
     }
 
-    private func resort() {
-        sorted = sort.sorted(model.photos)
-        let present = Set(model.photos.map(\.key))
-        selection.formIntersection(present)
+    /// Листание в просмотре переносит и выделение, если выбрано было одно это фото.
+    private func move(to next: PhotoKey?) {
+        if let next, let now = state.preview, state.selection.ids == [now] { state.select([next], keepHidden: false) }
+        state.preview = next
+    }
+
+    private var canDownload: Bool {
+        !state.selection.ids.isEmpty && !model.isBusy && source != nil && model.exportDisabledReason == nil
+    }
+    private var canDelete: Bool {
+        !state.visibleSelection.isEmpty && !model.isBusy && source != nil && state.deletion == nil && state.preview == nil
+            && model.photoOperationsUnavailableReason == nil
+    }
+
+    private func requestDeletion() {
+        guard canDelete else { return }
+        keepCopy = true
+        model.requestPhotoDeletion()
     }
 
     // MARK: Содержимое
 
     @ViewBuilder private var content: some View {
-        if model.currentPhotoBackend == nil {
+        if source == nil && model.photos.isEmpty {
             ContentUnavailableView(
                 "Фото недоступны", systemImage: "photo.badge.exclamationmark",
                 description: Text("Жду доступ к камере iPhone. Разблокируйте iPhone."))
@@ -62,89 +89,132 @@ struct PhotosView: View {
         } else if model.photos.isEmpty {
             ContentUnavailableView("На iPhone нет фото", systemImage: "photo.on.rectangle")
         } else {
-            grid
+            filterBar
+            Divider()
+            ZStack {
+                PhotoGrid(
+                    state: state, size: model.settings.thumbnailSize, loader: model.thumbnails, source: source,
+                    actions: PhotoGrid.Actions(
+                        open: { state.preview = $0 }, delete: requestDeletion, download: model.downloadSelection,
+                        canDownload: { canDownload }, canDelete: { canDelete }),
+                    onZoom: model.zoomThumbnails)
+                if state.visible.isEmpty { emptyFilter }
+            }
         }
     }
 
-    private var grid: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128, maximum: 168), spacing: 10)], spacing: 10) {
-                ForEach(sorted) { item in
-                    PhotoCell(
-                        item: item, selected: selection.contains(item.key),
-                        loader: model.thumbnails, source: model.currentPhotoBackend?.source)
-                    .onTapGesture {
-                        selection = photoSelection(
-                            after: item.key, command: NSEvent.modifierFlags.contains(.command), current: selection)
-                    }
+    private var emptyFilter: some View {
+        ContentUnavailableView(
+            state.filter == .new ? "Новых фото нет" : "Здесь пусто",
+            systemImage: state.filter == .new ? "checkmark.circle" : "photo.on.rectangle",
+            description: state.filter == .new ? Text("Всё, что есть на iPhone, уже есть на диске.") : nil)
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 12) {
+            Picker("Показать", selection: $state.filter) {
+                ForEach(filters, id: \.self) { f in
+                    Text("\(f.title) \(state.totals[f]?.count ?? 0)").tag(f)
                 }
             }
-            .padding(12)
-        }
-        .background {
-            // Клик по пустому месту снимает выбор.
-            Color.clear.contentShape(Rectangle()).onTapGesture { selection = [] }
-        }
-    }
-
-    // MARK: Панель и итог
-
-    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem {
-            Picker("Сортировка", selection: $sort) {
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            Spacer(minLength: 0)
+            Picker("Порядок", selection: $state.sort) {
                 ForEach(PhotoSortOrder.allCases, id: \.self) { Text($0.title).tag($0) }
             }
-            .pickerStyle(.segmented)
-        }
-        ToolbarItem {
-            Button { model.exportPhotos(expandedSelection) } label: {
-                Label("Выгрузить на Mac", systemImage: "square.and.arrow.down")
+            .labelsHidden()
+            .fixedSize()
+            HStack(spacing: 4) {
+                Image(systemName: "photo").font(.caption2)
+                Slider(value: $model.settings.thumbnailSize, in: AppSettings.thumbnailSizes)
+                    .controlSize(.small)
+                    .frame(width: 90)
+                    .accessibilityLabel("Размер превью")
+                Image(systemName: "photo").font(.body)
             }
-            .disabled(selection.isEmpty || busy || model.exportDisabledReason != nil)
-            .help(model.exportDisabledReason ?? "Скопировать выбранное в архив на Mac со сверкой")
+            .foregroundStyle(.secondary)
+            .help("Размер превью: ⌘+ и ⌘−")
         }
-        ToolbarItem {
-            Button {
-                keepCopy = true
-                deletion = PhotoDeletionRequest(items: expandedSelection)
-            } label: {
-                Label("Удалить…", systemImage: "trash")
-            }
-            .disabled(selection.isEmpty || busy || model.photoOperationsUnavailableReason != nil)
-            .help(model.photoOperationsUnavailableReason ?? "Удалить выбранное с iPhone")
-        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
     }
 
+    /// До сверки — только «Все»; «Похожие» — когда их ищут.
+    private var filters: [PhotosState.Filter] {
+        guard state.isCompared else { return [.all] }
+        return model.settings.visualCheck ? [.new, .all, .onDisk, .looksLike] : [.new, .all, .onDisk]
+    }
+
+    // MARK: Итог и действия
+
     private var footer: some View {
-        HStack(spacing: 12) {
-            if let op = model.photoOperation {
-                ProgressView().controlSize(.small)
-                Text("\(op)…")
-                Button("Отменить") { model.cancelPhotoOperation() }
-            } else if model.photosLoading {
-                ProgressView().controlSize(.small)
-                Text("Обновляю каталог…")
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                if let op = model.photoOperation {
+                    operation(op)
+                } else {
+                    summary
+                    Spacer()
+                    actions
+                }
             }
-            Spacer()
-            if let reason = model.photoOperationsUnavailableReason {
-                Text(reason).foregroundStyle(.orange)
-            }
-            let chosen = expandedSelection
-            if !chosen.isEmpty {
-                Text("Выбрано: " + RussianCopy.photosTotal(count: chosen.count, bytes: total(chosen)))
-                    .fontWeight(.medium)
-            }
-            Text(RussianCopy.photosTotal(count: model.photos.count, bytes: total(model.photos)))
-                .foregroundStyle(.secondary)
+            .font(.callout)
+            .frame(minHeight: 28)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
-        .font(.callout)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
         .background(.bar)
     }
 
-    private func total(_ items: [PhotoItem]) -> Int64 {
-        items.reduce(0) { $0 + $1.key.size }
+    @ViewBuilder private func operation(_ title: String) -> some View {
+        if let p = model.photoProgress, p.done < p.total {
+            ProgressView(value: Double(p.bytesDone), total: Double(max(1, p.bytesTotal))).frame(maxWidth: 260)
+            Text(RussianCopy.copyProgress(p)).monospacedDigit()
+        } else {
+            ProgressView().controlSize(.small)
+            Text("\(title)…")
+        }
+        Spacer()
+        Button("Отменить") { model.cancelPhotoOperation() }.help("⌘.")
+    }
+
+    @ViewBuilder private var summary: some View {
+        let chosen = state.total(state.selection.ids)
+        if model.photosLoading {
+            ProgressView().controlSize(.small)
+            Text("Обновляю каталог…").foregroundStyle(.secondary)
+        }
+        if let reason = model.photoOperationsUnavailableReason {
+            Text(reason).foregroundStyle(.orange)
+        } else if chosen.count > 0 {
+            Text(RussianCopy.selectionSummary(count: chosen.count, bytes: chosen.bytes, hidden: state.hiddenSelectionCount))
+                .fontWeight(.medium)
+        } else if state.isCompared, state.totals[.new] == nil {
+            Label("Новых фото нет", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        } else {
+            let all = state.totals[.all] ?? .init()
+            Text(RussianCopy.photosTotal(count: all.count, bytes: all.bytes)).foregroundStyle(.secondary)
+        }
+        if let similar = state.totals[.looksLike], state.filter != .looksLike {
+            Button("\(similar.count) \(RussianCopy.plural(similar.count, "похожее не выбрано", "похожих не выбраны", "похожих не выбраны")) — посмотреть") {
+                state.filter = .looksLike
+            }
+            .buttonStyle(.link)
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        let visible = state.visibleSelection.count, all = state.selection.ids.count
+        Button(visible > 0 ? "Удалить \(visible)…" : "Удалить…", action: requestDeletion)
+            .disabled(!canDelete)
+            .help(model.photoOperationsUnavailableReason ?? "Удалить с iPhone выбранное из того, что сейчас видно: ⌘⌫")
+        Button(all > 0 ? "Скачать \(all)" : "Скачать", action: model.downloadSelection)
+            .buttonStyle(.borderedProminent)
+            .disabled(!canDownload)
+            .help(model.exportDisabledReason ?? "Скачать выбранное на диск, с iPhone ничего не удаляется: ⌘E")
     }
 }
 
@@ -160,6 +230,8 @@ extension AppModel {
 /// даже если выбор/подборка меняются, пока лист открыт.
 struct PhotoDeletionRequest: Identifiable {
     let id = UUID()
+    /// iPhone, с которого удалять.
+    let udid: String?
     let items: [PhotoItem]
 }
 
@@ -167,17 +239,27 @@ struct PhotoDeletionRequest: Identifiable {
 /// подтверждение идёт в `AppModel.deletePhotos` — единственный путь удаления фото.
 struct PhotoDeletionSheet: View {
     let model: AppModel
-    let chosen: [PhotoItem]
+    let request: PhotoDeletionRequest
     @Binding var keepCopy: Bool
+
+    /// Live Photo — одно фото, как и на кнопке.
+    private var photos: [PhotoUnit] { photoUnits(request.items) }
+
+    /// Без копии — сколько из удаляемого не нашлось на диске (если сверка была).
+    private var notDownloaded: String? {
+        let missing = photos.filter { if case .onDisk? = model.photosState.statuses[$0.id] { false } else { true } }.count
+        guard !keepCopy, model.photosState.isCompared, missing > 0 else { return nil }
+        return "На диске не найдено: \(missing) из \(photos.count). Их копии не останется"
+    }
 
     var body: some View {
         let mode = model.currentPhotoBackend?.source.deletionMode ?? DeviceFindings.photoDeletionMode
         DeletionSheet(
-            title: RussianCopy.deletePhotos(count: chosen.count, bytes: chosen.reduce(0) { $0 + $1.key.size }),
-            warning: RussianCopy.photoDeletionWarning(mode),
+            title: RussianCopy.deletePhotos(count: photos.count, bytes: photos.reduce(0) { $0 + $1.bytes }),
+            warning: [notDownloaded, RussianCopy.photoDeletionWarning(mode)].compactMap { $0 }.joined(separator: "\n"),
             keepCopy: $keepCopy,
-            confirmDisabledReason: RussianCopy.confirmDisabledReason(keepCopy: keepCopy, archiveRoot: model.settings.archiveRoot),
-            onConfirm: { model.deletePhotos(chosen, keepCopy: keepCopy) })
+            confirmDisabledReason: keepCopy ? model.copyUnavailableReason : nil,
+            onConfirm: { model.deletePhotos(request.items, keepCopy: keepCopy, udid: request.udid) })
     }
 }
 
@@ -195,40 +277,6 @@ extension View {
         } message: { result in
             Text(result.message)
         }
-    }
-}
-
-/// Ячейка: превью (или заглушка), значок видео/Live Photo, размер; выбранная — с рамкой и галочкой.
-private struct PhotoCell: View {
-    let item: PhotoItem
-    let selected: Bool
-    let loader: ThumbnailLoader
-    let source: (any PhotoSource)?
-
-    var body: some View {
-        VStack(spacing: 4) {
-            PhotoThumbnail(item: item, loader: loader, source: source)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 3)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.white, Color.accentColor)
-                            .font(.title3)
-                            .padding(5)
-                    }
-                }
-            Text(RussianCopy.bytes(item.key.size))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(item.key.name), \(RussianCopy.bytes(item.key.size))")
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 }
 
@@ -288,7 +336,7 @@ struct PhotoThumbnail: View {
     }
 }
 
-/// Превью для сетки: `analysisImage(maxPixel: 256)` не больше 4 одновременно, кэш в памяти по ключу фото.
+/// Превью для сетки: `analysisImage` не больше 4 одновременно, кэш в памяти по ключу фото.
 /// Сбой — заглушка (повтор после перезагрузки каталога).
 @MainActor
 final class ThumbnailLoader {
@@ -299,21 +347,23 @@ final class ThumbnailLoader {
     let limiter = ConcurrencyLimiter(limit: 4)
 
     init() {
-        cache.countLimit = 3000
+        cache.totalCostLimit = 800_000_000
     }
 
-    func cached(_ item: PhotoItem) -> CGImage? {
-        cache.object(forKey: item.key.description as NSString)
+    private static func key(_ item: PhotoItem, _ maxPixel: Int) -> String { "\(item.key.description)@\(maxPixel)" }
+
+    func cached(_ item: PhotoItem, maxPixel: Int = 256) -> CGImage? {
+        cache.object(forKey: Self.key(item, maxPixel) as NSString)
     }
 
     /// nil — нет превью или запрос отменён (ячейка ушла с экрана).
-    func load(_ item: PhotoItem, from source: any PhotoSource) async -> CGImage? {
-        let key = item.key.description
+    func load(_ item: PhotoItem, from source: any PhotoSource, maxPixel: Int = 256) async -> CGImage? {
+        let key = Self.key(item, maxPixel)
         if let hit = cache.object(forKey: key as NSString) { return hit }
         guard !failed.contains(key) else { return nil }
         do {
-            let image = try await limiter.run { try await source.analysisImage(for: item, maxPixel: 256) }
-            cache.setObject(image, forKey: key as NSString)
+            let image = try await limiter.run { try await source.analysisImage(for: item, maxPixel: maxPixel) }
+            cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
             return image
         } catch is CancellationError {
             return nil

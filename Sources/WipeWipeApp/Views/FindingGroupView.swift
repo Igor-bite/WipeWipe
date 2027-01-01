@@ -11,13 +11,15 @@ struct FindingsView: View {
 
     @State private var byKey: [PhotoKey: PhotoItem] = [:]
     @State private var focused: PhotoKey?
-    @State private var preview: PhotoItem?
+    @State private var preview: PhotoKey?
+    /// Ширина сетки: по ней считается число колонок для стрелок ↑ и ↓.
+    @State private var gridWidth: CGFloat = 0
     @State private var deletion: PhotoDeletionRequest?
     @State private var keepCopy = true
     @FocusState private var gridFocused: Bool
 
     private var groups: [FindingGroup] { model.analysis.findings.filter { $0.kind == kind } }
-    private var busy: Bool { model.photoOperation != nil }
+    private var busy: Bool { model.isBusy }
 
     var body: some View {
         content
@@ -29,12 +31,28 @@ struct FindingsView: View {
             // Предложения вида (всё, кроме «оставить», в дублях и похожих) отмечаются, когда экран открыт.
             .onAppear { model.basket.show(kind) }
             .sheet(item: $deletion) { request in
-                PhotoDeletionSheet(model: model, chosen: request.items, keepCopy: $keepCopy)
+                PhotoDeletionSheet(model: model, request: request, keepCopy: $keepCopy)
             }
-            .sheet(item: $preview) { item in
-                PhotoPreviewSheet(item: item, loader: model.thumbnails, source: model.currentPhotoBackend?.source)
+            .sheet(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
+                PhotoPreviewSheet(
+                    items: groups.flatMap(\.members).compactMap { byKey[$0] },
+                    current: Binding(get: { preview }, set: { preview = $0; if let key = $0 { focused = key } }),
+                    loader: model.thumbnails, source: model.currentPhotoBackend?.source,
+                    selected: nil)
             }
             .photoOperationAlert(model)
+            .focusedSceneValue(\.deleteAction, ScreenAction(title: "Удалить подборку…", isEnabled: canDelete, run: requestDeletion))
+    }
+
+    private var canDelete: Bool {
+        !model.basket.items.isEmpty && !model.isBusy && deletion == nil && preview == nil
+            && model.photoOperationsUnavailableReason == nil
+    }
+
+    private func requestDeletion() {
+        guard canDelete else { return }
+        keepCopy = true
+        deletion = PhotoDeletionRequest(udid: model.photosUDID, items: model.basket.items)
     }
 
     // MARK: Содержимое
@@ -73,6 +91,7 @@ struct FindingsView: View {
     }
 
     private func list(_ groups: [FindingGroup]) -> some View {
+        ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16, pinnedViews: [.sectionHeaders]) {
                 ForEach(groups) { group in
@@ -86,21 +105,56 @@ struct FindingsView: View {
                         },
                         onOpen: { key in
                             focused = key
-                            preview = byKey[key]
+                            preview = key
                         })
                 }
             }
             .padding(12)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
         }
         .focusable()
         .focused($gridFocused)
         .focusEffectDisabled()
+        .task {
+            // Сразу при появлении фокус ещё не принимается: список не в окне.
+            try? await Task.sleep(for: .milliseconds(100))
+            gridFocused = true
+        }
         .onKeyPress(.space) {
-            guard let focused, let item = byKey[focused] else { return .ignored }
-            preview = item
+            guard let focused = shownFocus(groups) else { return .ignored }
+            preview = focused
             return .handled
         }
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
+            let move: GridNavigation.Move = switch press.key {
+            case .leftArrow: .left
+            case .rightArrow: .right
+            case .upArrow: .up
+            default: .down
+            }
+            let shown = groups.map { $0.members.filter { byKey[$0] != nil } }
+            if let next = GridNavigation.target(from: focused, move: move, groups: shown, columns: columns) {
+                focused = next
+                proxy.scrollTo(next)
+            }
+            return .handled
+        }
+        // X, и та же клавиша в русской раскладке.
+        .onKeyPress(characters: CharacterSet(charactersIn: "xXчЧ")) { _ in
+            guard let focused = shownFocus(groups), !busy else { return .ignored }
+            model.basket.toggle(focused)
+            return .handled
+        }
+        }
     }
+
+    /// Фото под клавиатурой, если оно всё ещё на экране: пересчёт находок мог убрать его группу.
+    private func shownFocus(_ groups: [FindingGroup]) -> PhotoKey? {
+        focused.flatMap { key in byKey[key] != nil && groups.contains { $0.members.contains(key) } ? key : nil }
+    }
+
+    /// Столько колонок помещает `LazyVGrid` с ячейками от 128 pt и промежутком 10.
+    private var columns: Int { max(1, Int((gridWidth - 24 + 10) / (128 + 10))) }
 
     // MARK: Подборка
 
@@ -116,16 +170,14 @@ struct FindingsView: View {
             if let reason = model.photoOperationsUnavailableReason {
                 Text(reason).foregroundStyle(.orange)
             }
-            Text(RussianCopy.basketSummary(count: basket.items.count, bytes: basket.bytes))
+            Text("X — отметить, пробел — просмотр").foregroundStyle(.tertiary)
+            Text(RussianCopy.basketSummary(count: photoUnits(basket.items).count, bytes: basket.bytes))
                 .fontWeight(.medium)
             Button("Очистить") { basket.clear() }
                 .disabled(basket.keys.isEmpty || busy)
-            Button("Удалить…") {
-                keepCopy = true
-                deletion = PhotoDeletionRequest(items: basket.items)
-            }
-            .disabled(basket.items.isEmpty || busy || model.photoOperationsUnavailableReason != nil)
-            .help(model.photoOperationsUnavailableReason ?? "Удалить подборку с iPhone")
+            Button("Удалить…", action: requestDeletion)
+                .disabled(!canDelete)
+                .help(model.photoOperationsUnavailableReason ?? "Удалить подборку с iPhone: ⌘⌫")
         }
         .font(.callout)
         .padding(.horizontal, 12)
@@ -215,7 +267,11 @@ private struct FindingCell: View {
                             .padding(5)
                     }
                 }
-                .shadow(color: focused ? Color.accentColor : .clear, radius: 4)
+                .overlay {
+                    // Где сейчас клавиатура: снаружи, чтобы не спорить с красной и зелёной рамкой.
+                    RoundedRectangle(cornerRadius: 9).inset(by: -4)
+                        .strokeBorder(focused ? Color.accentColor : .clear, lineWidth: 2)
+                }
             HStack(spacing: 4) {
                 if isKeep {
                     Text("оставить").fontWeight(.semibold).foregroundStyle(.green)
@@ -230,59 +286,5 @@ private struct FindingCell: View {
             "\(item.key.name), \(RussianCopy.bytes(item.key.size))" + (isKeep ? ", оставить" : "")
                 + (marked ? ", к удалению" : ""))
         .accessibilityAddTraits(marked ? [.isSelected, .isButton] : .isButton)
-    }
-}
-
-/// Крупный просмотр: `analysisImage(maxPixel: 2048)` через общий лимит запросов к iPhone.
-struct PhotoPreviewSheet: View {
-    let item: PhotoItem
-    let loader: ThumbnailLoader
-    let source: (any PhotoSource)?
-
-    @State private var image: CGImage?
-    @State private var error: String?
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                if let image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .scaledToFit()
-                } else if let error {
-                    ContentUnavailableView("Не удалось загрузить", systemImage: "photo.badge.exclamationmark",
-                                           description: Text(error))
-                } else {
-                    ProgressView()
-                }
-            }
-            .frame(minWidth: 560, idealWidth: 900, maxWidth: .infinity, minHeight: 420, idealHeight: 680, maxHeight: .infinity)
-            HStack {
-                Text(item.key.name).fontWeight(.medium)
-                Text(RussianCopy.bytes(item.key.size)).foregroundStyle(.secondary)
-                Text(item.key.created, format: .dateTime.day().month().year().hour().minute()).foregroundStyle(.secondary)
-                Spacer()
-                Button("Закрыть") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-        }
-        .padding(16)
-        .onKeyPress(.space) {
-            dismiss()
-            return .handled
-        }
-        .task {
-            guard let source else {
-                error = "iPhone не готов"
-                return
-            }
-            do {
-                image = try await loader.preview(item, from: source)
-            } catch is CancellationError {
-            } catch {
-                self.error = RussianCopy.operationError(error)
-            }
-        }
     }
 }

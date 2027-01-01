@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key><string>ru</string>
+    <key>CFBundleLocalizations</key><array><string>ru</string></array>
     <key>CFBundleIdentifier</key><string>house.local.wipewipe</string>
     <key>CFBundleName</key><string>WipeWipe</string>
     <key>CFBundleDisplayName</key><string>WipeWipe</string>
@@ -11,7 +13,8 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSRemovableVolumesUsageDescription</key><string>Доступ к фото на подключённом iPhone</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Скачивание фото с iPhone на внешний диск и поиск на нём уже скачанных</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Скачивание фото с iPhone на сетевой диск и поиск на нём уже скачанных</string>
     <key>NSCameraUsageDescription</key><string>Доступ к фото на подключённом iPhone</string>
 </dict>
 </plist>

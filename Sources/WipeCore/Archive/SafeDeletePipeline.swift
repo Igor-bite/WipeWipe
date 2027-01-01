@@ -20,6 +20,39 @@ public struct DeletableItem: Sendable, Hashable {
     }
 }
 
+/// Итог быстрой сверки выгруженной копии (без удаления с iPhone).
+public enum ExportVerification: Sendable, Equatable {
+    case verified
+    /// Прочитать файл на iPhone повторно нельзя: совпал только размер.
+    case sizeOnly
+    case mismatch(String)
+}
+
+/// Ход копирования: сколько элементов и байт обработано; `copiedID`/`copiedPath` — только что сохранённая копия.
+public struct PipelineProgress: Sendable, Equatable {
+    public var done = 0
+    public var total = 0
+    public var bytesDone: Int64 = 0
+    public var bytesTotal: Int64 = 0
+    public var copiedID: String?
+    public var copiedPath: String?
+
+    public init() {}
+
+    init(items: [DeletableItem]) {
+        total = items.count
+        bytesTotal = items.reduce(0) { $0 + max(0, $1.bytes) }
+    }
+
+    mutating func finish(_ item: DeletableItem, copy: String?) {
+        done += 1
+        bytesDone += max(0, item.bytes)
+        (copiedID, copiedPath) = (copy == nil ? nil : item.identifier, copy)
+    }
+}
+
+public typealias PipelineProgressHandler = @Sendable (PipelineProgress) async -> Void
+
 public struct DeleteOperations: Sendable {
     /// Скачать элемент в указанный файл.
     public var download: @Sendable (DeletableItem, URL) async throws -> Void
@@ -27,24 +60,30 @@ public struct DeleteOperations: Sendable {
     public var remoteSHA256: @Sendable (DeletableItem) async throws -> String
     /// Удалить элементы; вернуть identifier действительно удалённых.
     public var delete: @Sendable ([DeletableItem]) async throws -> Set<String>
-    /// Свободное место на томе (`volumeAvailableCapacityForImportantUsage`).
+    /// Свободное место на томе архива; папки нет — ошибка.
     public var freeSpace: @Sendable (URL) throws -> Int64
+    /// Быстрая сверка копии при выгрузке без удаления; nil — полный SHA-256, как перед удалением.
+    public var verifyExport: (@Sendable (DeletableItem, URL) async throws -> ExportVerification)?
 
     public init(
         download: @escaping @Sendable (DeletableItem, URL) async throws -> Void,
         remoteSHA256: @escaping @Sendable (DeletableItem) async throws -> String,
         delete: @escaping @Sendable ([DeletableItem]) async throws -> Set<String>,
-        freeSpace: @escaping @Sendable (URL) throws -> Int64
+        freeSpace: @escaping @Sendable (URL) throws -> Int64,
+        verifyExport: (@Sendable (DeletableItem, URL) async throws -> ExportVerification)? = nil
     ) {
         self.download = download
         self.remoteSHA256 = remoteSHA256
         self.delete = delete
         self.freeSpace = freeSpace
+        self.verifyExport = verifyExport
     }
 }
 
 public enum PipelineError: Error, Equatable {
     case insufficientSpace(needed: Int64, available: Int64)
+    /// Папки архива нет: диск отключён или папка удалена. Сами мы её не создаём.
+    case archiveRootUnavailable(String)
 }
 
 public struct PipelineReport: Sendable, Equatable {
@@ -52,6 +91,8 @@ public struct PipelineReport: Sendable, Equatable {
     public var exportedOnly: [String]
     public var failedVerification: [String]
     public var failed: [String]
+    /// Выгруженные, у которых сверен только размер (входят и в `exportedOnly`).
+    public var sizeOnly: [String] = []
 
     public init(deleted: [String] = [], exportedOnly: [String] = [], failedVerification: [String] = [], failed: [String] = []) {
         self.deleted = deleted
@@ -68,6 +109,7 @@ public struct SafeDeletePipeline: Sendable {
     static let noteInterrupted = "прервано"
     static let noteCancelled = "отменено"
     static let noteGroupNotVerified = "группа не прошла сверку"
+    static let noteSizeOnly = "сверен только размер"
 
     private let journal: JournalStore
     private let ops: DeleteOperations
@@ -81,28 +123,43 @@ public struct SafeDeletePipeline: Sendable {
     }
 
     /// Копирует и сверяет элементы, ничего не удаляя. Каждый результат пишется в журнал.
-    public func export(_ items: [DeletableItem], archiveRoot: URL) async throws -> PipelineReport {
+    /// Отключение iPhone или диска останавливает выгрузку ошибкой; готовые копии остаются.
+    public func export(
+        _ items: [DeletableItem], archiveRoot: URL, onProgress: PipelineProgressHandler? = nil
+    ) async throws -> PipelineReport {
         let items = Self.uniqueByIdentifier(items)
         try checkFreeSpace(for: items, archiveRoot: archiveRoot)
         let temp = try TempArea(archiveRoot: archiveRoot)
         defer { temp.remove() }
 
         var outcomes: [String: Outcome] = [:]
+        var sizeOnly: [String] = []
+        var progress = PipelineProgress(items: items)
+        await onProgress?(progress)
         for item in items {
             try Task.checkCancellation()
-            switch try await copyAndVerify(item, into: temp.url) {
+            switch try await copyAndVerify(item, into: temp.url, archiveRoot: archiveRoot, forExport: true) {
             case .verified(let copy):
-                try log(item, copy: copy, outcome: .exportedOnly, note: nil)
+                try log(item, copy: copy, outcome: .exportedOnly, note: copy.sizeOnly ? Self.noteSizeOnly : nil)
                 outcomes[item.identifier] = .exportedOnly
+                if copy.sizeOnly { sizeOnly.append(item.identifier) }
+                progress.finish(item, copy: copy.path)
             case .rejected(let outcome, let note):
                 try log(item, copy: nil, outcome: outcome, note: note)
                 outcomes[item.identifier] = outcome
+                progress.finish(item, copy: nil)
             }
+            await onProgress?(progress)
         }
-        return report(items, outcomes)
+        var result = report(items, outcomes)
+        result.sizeOnly = sizeOnly
+        return result
     }
 
-    public func delete(_ items: [DeletableItem], keepCopy: Bool, archiveRoot: URL) async throws -> PipelineReport {
+    /// `onProgress` — ход копирования (с копией).
+    public func delete(
+        _ items: [DeletableItem], keepCopy: Bool, archiveRoot: URL, onProgress: PipelineProgressHandler? = nil
+    ) async throws -> PipelineReport {
         let items = Self.uniqueByIdentifier(items)
         var outcomes: [String: Outcome] = [:]
         var copies: [String: ArchivedCopy] = [:]
@@ -112,16 +169,21 @@ public struct SafeDeletePipeline: Sendable {
             try checkFreeSpace(for: items, archiveRoot: archiveRoot)
             let temp = try TempArea(archiveRoot: archiveRoot)
             defer { temp.remove() }
+            var progress = PipelineProgress(items: items)
+            await onProgress?(progress)
             do {
                 for item in items {
                     try Task.checkCancellation()
-                    switch try await copyAndVerify(item, into: temp.url) {
+                    switch try await copyAndVerify(item, into: temp.url, archiveRoot: archiveRoot, forExport: false) {
                     case .verified(let copy):
                         copies[item.identifier] = copy
+                        progress.finish(item, copy: copy.path)
                     case .rejected(let outcome, let note):
                         try log(item, copy: nil, outcome: outcome, note: note)
                         outcomes[item.identifier] = outcome
+                        progress.finish(item, copy: nil)
                     }
+                    await onProgress?(progress)
                 }
             } catch {
                 // Уже сделанные копии остаются в архиве — отмечаем их в журнале как выгруженные.
@@ -224,6 +286,7 @@ public struct SafeDeletePipeline: Sendable {
     struct ArchivedCopy: Sendable {
         let path: String
         let sha256: String
+        var sizeOnly = false
     }
 
     enum CopyResult {
@@ -234,7 +297,35 @@ public struct SafeDeletePipeline: Sendable {
     /// Скачать во временный файл → размер == `bytes` → SHA-256 копии == SHA-256 повторного чтения →
     /// в архив (без перезаписи; уже лежащая копия с тем же SHA-256 переиспользуется).
     /// Сверка до перемещения: неподтверждённая копия в архив не попадает.
-    private func copyAndVerify(_ item: DeletableItem, into tempDir: URL) async throws -> CopyResult {
+    /// `forExport` — удаления не будет: годится быстрая сверка `verifyExport`, а отключение iPhone
+    /// останавливает всё (иначе каждый следующий файл «не удался» бы по очереди).
+    private func copyAndVerify(
+        _ item: DeletableItem, into tempDir: URL, archiveRoot: URL, forExport: Bool
+    ) async throws -> CopyResult {
+        try Self.requireFolder(archiveRoot)
+        do {
+            let result = try await copyAndVerifyOnce(item, into: tempDir, archiveRoot: archiveRoot, forExport: forExport)
+            // Сбой из-за отключённого диска — не сбой этого файла.
+            if case .rejected = result { try Self.requireFolder(archiveRoot) }
+            return result
+        } catch let error as CopyFailure {
+            try Self.requireFolder(archiveRoot)
+            if forExport, stopsEverything(error.underlying) { throw error.underlying }
+            return .rejected(.failed, note: "копирование: \(error.underlying)")
+        }
+    }
+
+    private struct CopyFailure: Error { let underlying: any Error }
+
+    static func requireFolder(_ url: URL) throws {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue
+        else { throw PipelineError.archiveRootUnavailable(url.path) }
+    }
+
+    private func copyAndVerifyOnce(
+        _ item: DeletableItem, into tempDir: URL, archiveRoot: URL, forExport: Bool
+    ) async throws -> CopyResult {
         let fm = FileManager.default
         let ext = item.archiveURL.pathExtension
         let tmp = tempDir.appending(path: ext.isEmpty ? UUID().uuidString : "\(UUID().uuidString).\(ext)")
@@ -245,7 +336,7 @@ public struct SafeDeletePipeline: Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return .rejected(.failed, note: "копирование: \(error)")
+            throw CopyFailure(underlying: error)
         }
 
         let size: Int64
@@ -260,31 +351,55 @@ public struct SafeDeletePipeline: Sendable {
             return .rejected(.failedVerification, note: "размер копии \(size) ≠ \(item.bytes)")
         }
 
-        let remoteSHA: String
-        do {
-            remoteSHA = try await ops.remoteSHA256(item)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return .rejected(.failedVerification, note: "повторное чтение: \(error)")
-        }
-        guard remoteSHA.lowercased() == localSHA.lowercased() else {
-            return .rejected(.failedVerification, note: "SHA-256 не совпал")
+        var sizeOnly = false
+        if forExport, let verify = ops.verifyExport {
+            let verdict: ExportVerification
+            do { verdict = try await verify(item, tmp) } catch is CancellationError { throw CancellationError() } catch {
+                throw CopyFailure(underlying: error)
+            }
+            switch verdict {
+            case .verified: break
+            case .sizeOnly: sizeOnly = true
+            case .mismatch(let note): return .rejected(.failedVerification, note: note)
+            }
+        } else {
+            let remoteSHA: String
+            do {
+                remoteSHA = try await ops.remoteSHA256(item)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return .rejected(.failedVerification, note: "повторное чтение: \(error)")
+            }
+            guard remoteSHA.lowercased() == localSHA.lowercased() else {
+                return .rejected(.failedVerification, note: "SHA-256 не совпал")
+            }
         }
 
         do {
+            // Копия на другом диске не заменяет копию в выбранной папке.
             if let existing = try journal.archivedPath(sha256: localSHA),
+               Self.isInside(existing, folder: archiveRoot),
                Self.isIntactCopy(at: existing, bytes: item.bytes, sha256: localSHA) {
-                return .verified(ArchivedCopy(path: existing, sha256: localSHA))
+                return .verified(ArchivedCopy(path: existing, sha256: localSHA, sizeOnly: sizeOnly))
             }
             try fm.createDirectory(at: item.archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let destination = ArchiveLayout.uniqued(item.archiveURL, fileManager: fm)
+            // Копия должна пережить выдернутый диск: перед удалением с iPhone — и мимо кэша самого диска.
+            try flushToDisk(tmp, full: !forExport)
             try fm.moveItem(at: tmp, to: destination)   // не перезаписывает: при занятом пути бросает
+            // Каталоги умеют сбрасывать не все файловые системы.
+            try? flushToDisk(destination.deletingLastPathComponent(), full: !forExport)
             try journal.recordArchived(sha256: localSHA, path: destination.path)
-            return .verified(ArchivedCopy(path: destination.path, sha256: localSHA))
+            return .verified(ArchivedCopy(path: destination.path, sha256: localSHA, sizeOnly: sizeOnly))
         } catch {
             return .rejected(.failed, note: "сохранение копии: \(error)")
         }
+    }
+
+    static func isInside(_ path: String, folder: URL) -> Bool {
+        URL(filePath: path).resolvingSymlinksInPath().path
+            .hasPrefix(folder.resolvingSymlinksInPath().path + "/")
     }
 
     /// Уже лежащая копия переиспользуется, только если это обычный файл нужного размера с тем же SHA-256.
@@ -336,6 +451,7 @@ public struct SafeDeletePipeline: Sendable {
         let url: URL
 
         init(archiveRoot: URL) throws {
+            try SafeDeletePipeline.requireFolder(archiveRoot)
             url = archiveRoot.appending(path: SafeDeletePipeline.tempDirectoryName).appending(path: UUID().uuidString)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         }

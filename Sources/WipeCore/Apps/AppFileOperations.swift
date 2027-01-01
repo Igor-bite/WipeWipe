@@ -38,10 +38,22 @@ public func appFileDeleteOperations(fs: any RemoteFileSystem) -> DeleteOperation
 }
 
 /// Свободное место тома папки архива (создаёт её при необходимости).
-func archiveFreeSpace(at url: URL) throws -> Int64 {
-    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-    let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-    return values.volumeAvailableCapacityForImportantUsage ?? 0
+/// `.max` — диск этого не сообщает. Папка не создаётся: её отсутствие означает, что диск отключён.
+public func archiveFreeSpace(at url: URL) throws -> Int64 {
+    try SafeDeletePipeline.requireFolder(url)
+    // Свежий URL: значения ресурсов кэшируются в нём самом.
+    let values = try URL(filePath: url.path).resourceValues(
+        forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+    return usableFreeSpace(
+        important: values.volumeAvailableCapacityForImportantUsage, plain: values.volumeAvailableCapacity) ?? .max
+}
+
+/// «Важное» место (с учётом очищаемого) macOS считает только для своих APFS-дисков; для exFAT и сетевых
+/// отдаёт 0 или ничего — тогда берётся обычное свободное место.
+/// nil — диск не сообщает, сколько места: это не повод отказать в копировании.
+func usableFreeSpace(important: Int64?, plain: Int?) -> Int64? {
+    if let important, important > 0 { return important }
+    return plain.map(Int64.init)
 }
 
 /// Выгрузка и удаление файлов Documents одного приложения через `SafeDeletePipeline`.

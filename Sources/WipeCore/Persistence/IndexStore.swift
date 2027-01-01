@@ -31,7 +31,42 @@ public final class IndexStore: Sendable {
                 );
                 """)
         }
+        migrator.registerMigration("v2") { db in
+            for table in SignatureTable.allCases {
+                try db.execute(sql: """
+                    CREATE TABLE \(table.rawValue) (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        stamp TEXT NOT NULL,
+                        data BLOB NOT NULL
+                    );
+                    """)
+            }
+        }
         try migrator.migrate(queue)
+    }
+
+    // MARK: Отпечатки для поиска похожих (см. VisualMatcher.swift)
+
+    enum SignatureTable: String, CaseIterable { case disk = "disk_signature", photo = "photo_signature" }
+
+    /// Построчно: таблица бывает на сотни тысяч файлов, а нужна обычно часть.
+    func signatureRows(
+        table: SignatureTable, _ visit: (_ id: String, _ stamp: String, _ data: Data) -> Void
+    ) throws {
+        try queue.read { db in
+            let rows = try Row.fetchCursor(db, sql: "SELECT id, stamp, data FROM \(table.rawValue)")
+            while let row = try rows.next() { visit(row["id"], row["stamp"], row["data"]) }
+        }
+    }
+
+    func putSignatures(table: SignatureTable, _ rows: [(id: String, stamp: String, data: Data)]) throws {
+        try queue.write { db in
+            for row in rows {
+                try db.execute(
+                    sql: "INSERT OR REPLACE INTO \(table.rawValue) (id, stamp, data) VALUES (?, ?, ?)",
+                    arguments: [row.id, row.stamp, row.data])
+            }
+        }
     }
 
     public func get(_ key: PhotoKey) throws -> PhotoAnalysis? {

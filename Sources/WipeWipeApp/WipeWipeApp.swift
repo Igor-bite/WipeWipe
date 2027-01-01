@@ -3,14 +3,24 @@ import WipeCore
 
 @main
 struct WipeWipeApp: App {
-    @State private var model = AppModel()
+    @State private var model = makeModel()
+
+    /// `WIPEWIPE_DEMO=1` в отладочной сборке — придуманный iPhone вместо настоящего.
+    @MainActor private static func makeModel() -> AppModel {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["WIPEWIPE_DEMO"] != nil { return Demo.makeModel() }
+        #endif
+        return AppModel()
+    }
 
     var body: some Scene {
         Window("WipeWipe", id: "main") {
             RootView(model: model)
-                .frame(minWidth: 800, minHeight: 520)
+                .frame(minWidth: 860, minHeight: 560)
+                .environment(\.locale, Locale(identifier: "ru_RU"))
                 .task { model.start() }
         }
+        .commands { AppCommands(model: model) }
         Settings { SettingsView(model: model) }
     }
 }
@@ -28,6 +38,8 @@ struct RootView: View {
         .task(id: model.photosLoadTrigger) { await model.loadPhotosIfNeeded() }
         // Приложения нужны обзору (сегмент «Приложения», «Тяжёлые приложения») — тоже грузим сразу.
         .task(id: model.deviceInfo?.udid) { await model.loadAppsIfNeeded() }
+        .onChange(of: model.compareTrigger, initial: true) { model.startCompare() }
+        .onChange(of: model.photosLoadTrigger) { model.resumeCompare() }
         .toolbar {
             ToolbarItem(placement: .navigation) { deviceStatus }
             if let p = model.analysis.progress, p.total > 0 {
@@ -52,10 +64,11 @@ struct RootView: View {
                 }
             }
             ToolbarItem {
-                Button { model.refreshStorageInBackground() } label: {
+                Button { model.refreshAll() } label: {
                     Label("Обновить", systemImage: "arrow.clockwise")
                 }
-                .disabled(model.deviceInfo == nil)
+                .disabled(model.deviceInfo == nil || model.isBusy)
+                .help("Перечитать фото, приложения и место на iPhone: ⌘R")
             }
         }
     }
@@ -81,7 +94,7 @@ struct RootView: View {
         } else {
             switch model.selection ?? .overview {
             case .overview: OverviewView(model: model)
-            case .photos(.all): PhotosView(model: model, filter: .all)
+            case .photos(.all): PhotosView(model: model)
             case .photos(let filter):
                 if let kind = filter.findingKind { FindingsView(model: model, filter: filter, kind: kind).id(filter) }
             case .apps: AppsView(model: model)

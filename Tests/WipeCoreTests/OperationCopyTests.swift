@@ -27,15 +27,15 @@ struct OperationCopyTests {
     }
 
     @Test func exportSummary() {
-        #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a"])) == "Выгружено 1 файл на Mac")
+        #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a"])) == "Скачано 1 файл")
         #expect(RussianCopy.exportSummary(PipelineReport(exportedOnly: ["a", "b", "c", "d", "e"], failedVerification: ["f"], failed: ["g", "h"]))
-            == "Выгружено 5 файлов на Mac; не прошли сверку 1; не удалось скопировать 2 файла")
+            == "Скачано 5 файлов; не прошли сверку 1; не удалось скопировать 2 файла")
     }
 
     @Test func insufficientSpaceText() {
         #expect(RussianCopy.operationError(PipelineError.insufficientSpace(needed: 2_000_000_000, available: 1_500_000_000))
-            == "Недостаточно места в архиве: нужно 2\u{A0}ГБ, доступно 1,5\u{A0}ГБ")
-        #expect(RussianCopy.operationError(PhotoOperationError.noArchiveRoot) == "Выберите папку архива в настройках")
+            == "Недостаточно места: нужно 2\u{A0}ГБ, доступно 1,5\u{A0}ГБ")
+        #expect(RussianCopy.operationError(PhotoOperationError.noArchiveRoot) == "Выберите папку, куда скачивать")
     }
 
     @Test func cancellationAndDeviceErrorTexts() {
@@ -53,7 +53,7 @@ struct OperationCopyTests {
 
     @Test func confirmDisabledReason() {
         let root = URL(filePath: "/archive")
-        #expect(RussianCopy.confirmDisabledReason(keepCopy: true, archiveRoot: nil) == "Выберите папку архива в настройках")
+        #expect(RussianCopy.confirmDisabledReason(keepCopy: true, archiveRoot: nil) == "Выберите папку, куда скачивать")
         #expect(RussianCopy.confirmDisabledReason(keepCopy: false, archiveRoot: nil) == nil)
         #expect(RussianCopy.confirmDisabledReason(keepCopy: true, archiveRoot: root) == nil)
         #expect(RussianCopy.journalUnavailable == "Журнал недоступен")
